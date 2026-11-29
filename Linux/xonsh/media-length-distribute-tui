@@ -1,0 +1,101 @@
+#!/bin/sh
+//bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
+#:package Spectre.Console@0.57.2
+#:package Terminal.Gui@2.4.17
+#:property Configuration=Release
+#:include utilities.cs
+#:include tui.cs
+
+// Dialog front end for media-length-distribute.
+//
+// Asks how many parts and how to sort, then hands both over. All the actual work --
+// reading the durations, balancing the parts, moving the files -- lives there.
+//
+// The sibling of media-length-move-tui, and deliberately plainer than it. That one
+// offers presets because the useful listening lengths are a short list; here the
+// answer depends entirely on the folder in front of you, so there is nothing sensible
+// to preset and a box to type in is the whole dialog.
+
+ArgVals a = new Args("media-length-distribute-tui", "Choose how many parts in a dialog, then run media-length-distribute")
+    .Flag("-n", "--dry-run", help: "Show the composed command without running it")
+    .Parse(args);
+
+int? parts = AskParts();
+
+if (parts is null)
+{
+    Ui.Warn("Operation cancelled by user.");
+    return 0;
+}
+
+bool? sortByTime = Dlg.YesNo(
+    "Sorting Preference",
+    "Sort files by modified time?\n(Selecting 'No' will sort alphabetically by name)");
+
+if (sortByTime is null)
+{
+    Ui.Warn("Operation cancelled by user.");
+    return 0;
+}
+
+string sortArg = sortByTime.Value ? "true" : "false";
+
+Ui.Info($"\nRunning media-length-distribute (Parts: {parts.Value}, " +
+        $"Sort by modified time: {sortByTime.Value})...\n");
+
+if (a.Flag("dry-run"))
+{
+    Ui.Line($"[dim]media-length-distribute -p {parts.Value} -s {sortArg}[/]");
+    return 0;
+}
+
+return Proc.Call("media-length-distribute",
+                 "-p", parts.Value.ToString(CultureInfo.InvariantCulture),
+                 "-s", sortArg);
+
+/// Ask how many parts to divide the folder into, until an answer is a usable whole
+/// number or the dialog is cancelled. Re-asking with the reason beats abandoning the
+/// run over a typo.
+///
+/// The bounds are checked here as well as in media-length-distribute, which is not
+/// duplication for its own sake: the program is the authority and refuses on its own,
+/// but it can only do so after it has scanned the folder, and by then the dialog is
+/// gone and the answer has to be retyped from scratch. Catching it in the box lets the
+/// number be corrected where it was entered.
+///
+/// Only the fixed bounds are checked here. Whether the folder actually holds enough
+/// files to fill that many parts is left to the program, which is the only one of the
+/// two that has looked.
+static int? AskParts()
+{
+    const int Fewest = 1;
+    const int Most = 999;
+
+    string message = $"How many parts should the media be divided into?\n\n"
+                   + $"A whole number from {Fewest} to {Most}.";
+
+    while (true)
+    {
+        string? typed = Dlg.Input("Media Length Distribute", message);
+        if (typed is null) return null;
+
+        string trimmed = typed.Trim();
+
+        // TryParse rather than Convert: a wrong answer here has to come back as a
+        // question, not as an exception that takes the dialog down with it. Integer
+        // only, so "7 parts" and "7.5" are refused rather than quietly becoming 7 --
+        // a number that was not meant is worse than one that was not accepted.
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                         out int parts))
+        {
+            if (parts >= Fewest && parts <= Most) return parts;
+
+            message = $"\"{trimmed}\" is outside the usable range.\n\n"
+                    + $"A whole number from {Fewest} to {Most}.";
+            continue;
+        }
+
+        message = $"\"{trimmed}\" is not a whole number.\n\n"
+                + $"A whole number from {Fewest} to {Most}.";
+    }
+}

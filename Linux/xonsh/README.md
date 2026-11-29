@@ -49,13 +49,13 @@ do not have the conda environment activated.
 
 | File | Contents | Included by |
 | --- | --- | --- |
-| `utilities.cs` | `Ui`, `Proc`, `Fs`, `Media`, `Crypto`, `Snd`, `Clip`, `Num`, `Sys`, `PassStore`, `Paths`, `Args` | all 87 |
-| `tui.cs` | `Dlg` — modal dialogs | the 5 that need a dialog box |
+| `utilities.cs` | `Ui`, `Proc`, `Fs`, `Media`, `Crypto`, `Snd`, `Clip`, `Num`, `Sys`, `PassStore`, `Paths`, `Args` | every program |
+| `tui.cs` | `Dlg` — modal dialogs | the `-tui` wrappers that need a dialog box |
 
 `#:include` compiles the file into the including program, so **every type
 `utilities.cs` mentions must resolve in every program that includes it**. That is
 why `utilities.cs` references only the BCL and Spectre.Console, and why the
-Terminal.Gui helpers live in a separate `tui.cs` — otherwise all 87 programs would
+Terminal.Gui helpers live in a separate `tui.cs` — otherwise every program would
 have to carry Terminal.Gui.
 
 Notable pieces:
@@ -189,7 +189,7 @@ sensibly from a pipe or a cron job.
 
 This builds in place. It installs nothing. Run it once after cloning so the first
 real use of each program does not pay the compile, and again after editing
-`utilities.cs` — a change there invalidates all 87 caches.
+`utilities.cs` — a change there invalidates every program's cache.
 
 Build output goes to `~/.local/share/dotnet/runfile` (~2 MB per program).
 
@@ -217,19 +217,20 @@ Note that these share names with the xonsh originals. Whichever comes first on
 
 ## Packages
 
-Six, total. Only Spectre.Console is on more than five programs.
+Seven, total. Only Spectre.Console and Terminal.Gui are on more than two programs.
 
 | Package | Used by |
 | --- | --- |
-| `Spectre.Console` 0.57.2 | all 87 (replaces `rich` and `simple_term_menu`) |
-| `Terminal.Gui` 2.4.17 | the 5 dialog programs (replaces `prompt_toolkit`) |
+| `Spectre.Console` 0.57.2 | every program (replaces `rich` and `simple_term_menu`) |
+| `Terminal.Gui` 2.4.17 | the `-tui` dialog wrappers (replaces `prompt_toolkit`) |
 | `PdfPig` 0.1.15 | `pdf-combine`, `pdf-split` |
-| `Google.Cloud.TextToSpeech.V1` | `text-to-speech` |
-| `Google.Apis.Auth` | `ocr-genai` |
-| `ScottPlot` 5.x | `audiobook-distribution` |
+| `VersOne.Epub` 3.3.6 | `epub-split` |
+| `Google.Cloud.TextToSpeech.V1` 3.18.0 | `text-to-speech` |
+| `Google.Apis.Auth` 1.71.0 | `ocr-genai` |
+| `ScottPlot` 5.1.59 | `audiobook-distribution` |
 
-Versions are pinned rather than `@*` so a future release cannot silently change 87
-programs at once.
+Versions are pinned rather than `@*` so a future release cannot silently change every
+program at once.
 
 Everything else shells out to the tools the originals used — `ffmpeg`, `mkvmerge`,
 `cwebp`, `tesseract`, `pandoc`, `ebook-convert`, `gs`, `pdftotext`, `magick`,
@@ -327,7 +328,7 @@ confirmation does not carry a search hint.
 
 Every menu takes **Escape** to cancel. Because these menus gate the work that
 follows, cancelling one cancels the command: it prints `Cancelled.`, exits 0, and
-touches nothing. 17 programs have menus and all of them behave this way.
+touches nothing. Every program with a menu behaves this way.
 
 Note that a lone Escape can take a moment to register — the terminal has to rule
 out an escape *sequence* (an arrow key sends `ESC [ A`) before it can treat the
@@ -460,7 +461,7 @@ set there. Nothing about the rate is decided in the program; the point is to sto
 overriding a preference that already exists.
 
 `Snd.Speak` is only for audio meant to be listened to. The notification beeps stay on
-`Snd.Play` and ffplay at 1x, as they were -- 46 programs use those and none of them
+`Snd.Play` and ffplay at 1x, as they were -- all but those two use them, and none
 wants a rate meant for speech. `--no-video` keeps mpv windowless even against a config
 saying `fullscreen=yes`, checked rather than assumed, and it falls back to ffplay where
 mpv is absent: played at the wrong speed beats not played. Naming files *and*
@@ -995,7 +996,7 @@ Deliberate, all of them:
   timestamps directly, with identical spacing, instantly.
 - **`shortcut-update` no longer wipes `~/.local/share/dotnet/runfile`.** That is
   where this suite's compiled output lives; the original `rm -rf` would have forced
-  all 88 programs to rebuild every other Saturday. It now prunes artifacts older
+  every program to rebuild every other Saturday. It now prunes artifacts older
   than 30 days.
 - **`get-passphrase-strength` is exact.** The original divided a 47-digit keyspace
   through a double, losing everything past the sixteenth digit. It now uses exact

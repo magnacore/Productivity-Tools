@@ -1,0 +1,236 @@
+#!/bin/sh
+//bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
+#:package Spectre.Console@0.57.2
+#:property Configuration=Release
+#:include utilities.cs
+
+// Split all the media in the current directory into a given number of equal-length
+// folders. A 100 minute backlog in 7 parts becomes seven ~14 minute folders.
+//
+// The sibling of media-length-move, which answers the other question. That one takes
+// media off the top until it adds up to a length you name, and leaves the rest where
+// it is -- "give me three hours to listen to". This one takes everything and divides
+// it -- "break this up into a week of sessions". So the input there is a duration and
+// the input here is a count, and the duration falls out of the arithmetic.
+//
+// Playing order is kept: each part is a contiguous run of the sorted list, so a series
+// stays in sequence. The balancing is in Media.Distribute, which is tested.
+
+ArgVals a = new Args("media-length-distribute", "Distribute media into a number of equal-length folders")
+    .Opt("-p", "--parts", @default: "7", help: "How many folders to divide the media into")
+    .Opt("-s", "--sort", @default: "true", valueOptional: true, constValue: "true",
+         help: "Sort by modified time (on by default). Use '-s false' to sort by name.")
+    .Flag("-n", "--dry-run", help: "Show the distribution without moving anything")
+    .Parse(args);
+
+int parts = a.Int("parts");
+bool sortByTime = a.Bool("sort", true);
+bool dryRun = a.Flag("dry-run");
+
+// Refused before anything is scanned, because scanning a large folder costs an ffprobe
+// per file and there is no point paying it for a request that cannot be honoured.
+//
+// The ceiling is arbitrary but not pointless: past a few hundred the folders stop
+// being sessions and start being a mess, and a stray keystroke turning 7 into 70000
+// should not spend ten minutes creating folders before anyone notices.
+if (parts < MinParts() || parts > MaxParts())
+{
+    Ui.Warn($"Parts must be between {MinParts()} and {MaxParts()}; got {parts}.");
+    return 1;
+}
+
+Ui.Begin($"Distributing media into {parts} part(s)");
+
+IReadOnlyList<string> allFiles = Fs.CurrentDirFiles();
+
+if (sortByTime) allFiles = [.. allFiles.OrderBy(File.GetLastWriteTime)];
+else allFiles = [.. allFiles.OrderBy(f => f.ToLowerInvariant(), StringComparer.Ordinal)];
+
+// Non-media is skipped silently, as media-length-move does -- a folder of podcasts
+// usually has a stray .txt or cover art in it, and naming each one buries the table.
+List<string> mediaFiles = [.. allFiles.Where(Fs.IsMedia)];
+
+if (mediaFiles.Count == 0)
+{
+    Ui.Warn("\nNo media files found to distribute.");
+    Ui.End();
+    return 0;
+}
+
+// A part with nothing in it is worse than being told no, so this is a refusal rather
+// than a quiet reduction to however many files there are. Reducing silently would also
+// mean the folder names no longer say what was asked for.
+if (parts > mediaFiles.Count)
+{
+    Ui.Warn($"\nOnly {mediaFiles.Count} media file(s) here, which cannot fill {parts} parts.");
+    Ui.Line($"[dim]Try -p {mediaFiles.Count} or fewer.[/]");
+    Ui.End();
+    return 1;
+}
+
+// ffprobe is a fork per file, so ask for them all at once -- the same call
+// media-length makes, and for the same reason. Unlike media-length-move, this has to
+// read every file before it can place any of them, so a 500 file backlog pays 500
+// forks up front; serially that is seconds of dead time for no reason.
+//
+// TrackParallel keeps the results in the order the files were given, which is what
+// everything below depends on.
+IReadOnlyList<double> durations = Ui.TrackParallel(
+    mediaFiles, $"[bold cyan]Reading {mediaFiles.Count} file(s): [/]", Media.Duration);
+
+double totalDuration = durations.Sum();
+
+IReadOnlyList<int> counts = Media.Distribute(durations, parts);
+
+if (counts.Count == 0)
+{
+    Ui.Warn("\nCould not divide these files into that many parts.");
+    Ui.End();
+    return 1;
+}
+
+// The label is the average part, to the nearest minute. The parts themselves vary
+// either side of it, because files do not come in convenient lengths -- seven parts
+// of a 100 minute folder average 14.28 minutes and are labelled 14m.
+//
+// Nearest rather than rounded up. Rounding up reads as the safer choice, and for the
+// sizes this is normally used at the two agree to within a minute either way, but it
+// goes wrong at the small end: three minutes and one second of media came out
+// labelled "4m", a third longer than it is. Nearest is never more than thirty seconds
+// out whatever the size.
+//
+// The floor of one minute is so that a folder of very short clips still gets a name
+// rather than "0m".
+int labelMinutes = Math.Max(1, (int)Math.Round(totalDuration / parts / 60.0,
+                                               MidpointRounding.AwayFromZero));
+
+// Two digits at least, so "Part_02" sorts before "Part_10" in any listing; wider only
+// if the count demands it.
+int width = Math.Max(2, parts.ToString(CultureInfo.InvariantCulture).Length);
+
+string FolderName(int part) =>
+    $"{labelMinutes}m_Part_{(part + 1).ToString(CultureInfo.InvariantCulture).PadLeft(width, '0')}";
+
+// --- What the split came out as ---------------------------------------------
+
+// Two columns, laid out like media-length-move's, because Ui.AddSeparator puts a
+// Rule in the second cell of a two-cell row -- a Rule expands to fill whatever
+// column it lands in, so a third column would be squeezed to nothing by it.
+Table table = Ui.NewTable($"{mediaFiles.Count} file(s) in {parts} part(s)",
+                          "Duration", "Folder");
+table.Columns[0].RightAligned();
+table.Columns[1].LeftAligned();
+
+int cursor = 0;
+
+for (int part = 0; part < counts.Count; part++)
+{
+    double partDuration = 0;
+    for (int taken = 0; taken < counts[part]; taken++) partDuration += durations[cursor + taken];
+
+    table.AddRow(
+        Ui.Dim(part, $"[green]{Media.Hms(partDuration)}[/]"),
+        Ui.Dim(part, $"[cyan]{Ui.Esc(FolderName(part))}[/]  [dim]({counts[part]} " +
+                     $"{(counts[part] == 1 ? "file" : "files")})[/]"));
+
+    cursor += counts[part];
+}
+
+Ui.AddSeparator(table);
+table.AddRow(
+    $"[bold green]{Media.Hms(totalDuration)}[/]",
+    $"[bold green]Total across {parts} part(s), {mediaFiles.Count} file(s)[/]");
+
+Ui.Show(table);
+
+// --- Place them ---------------------------------------------------------------
+
+// (file, folder) pairs, in the order they will be moved.
+List<(string File, string Folder)> placements = [];
+
+cursor = 0;
+
+for (int part = 0; part < counts.Count; part++)
+    for (int taken = 0; taken < counts[part]; taken++)
+        placements.Add((mediaFiles[cursor++], FolderName(part)));
+
+// Checked before a single file moves, and before the dry run reports, because a dry
+// run whose whole job is to say what would happen should say that this would not.
+//
+// A part folder left over from an earlier run would otherwise take some of this run's
+// files and leave the rest behind, and the two runs' contents would be interleaved
+// beyond telling apart. Fs.Move refuses to overwrite, so nothing would be destroyed --
+// but a half-moved folder is still a mess to undo by hand.
+//
+// An empty leftover folder is deliberately allowed through: there is nothing in it to
+// confuse, and it is about to be filled anyway.
+List<string> occupied = [.. placements.Select(p => p.Folder).Distinct()
+                                      .Where(folder => Directory.Exists(folder)
+                                                    && Directory.EnumerateFileSystemEntries(folder).Any())];
+
+if (occupied.Count > 0)
+{
+    Ui.Warn($"\nThese folders already exist and are not empty: {string.Join(", ", occupied)}");
+    Ui.Line("[dim]Move or remove them first, or pick a different number of parts.[/]");
+    Ui.End();
+    return 1;
+}
+
+// A plain file sitting where a part folder needs to go. Unlikely, but Directory.
+// CreateDirectory throws an IOException for it, and an unhandled stack trace is a poor
+// way to learn that something in the folder is named "14m_Part_01".
+List<string> blocked = [.. placements.Select(p => p.Folder).Distinct().Where(File.Exists)];
+
+if (blocked.Count > 0)
+{
+    Ui.Warn($"\nThese names are already files, so no folder can be made for them: " +
+            $"{string.Join(", ", blocked)}");
+    Ui.Line("[dim]Rename them, or pick a different number of parts.[/]");
+    Ui.End();
+    return 1;
+}
+
+if (dryRun)
+{
+    Ui.Line("\n[bold yellow]Dry run:[/] nothing has been moved.\n");
+
+    // The counts above are not enough to check a dry run against -- what you want to
+    // see is which file landed where, particularly at the boundaries.
+    foreach (IGrouping<string, (string File, string Folder)> group in placements.GroupBy(p => p.Folder))
+    {
+        Ui.Line($"[cyan]{Ui.Esc(group.Key)}/[/]");
+        foreach ((string file, _) in group) Ui.Line($"  [dim]{Ui.Esc(file)}[/]");
+    }
+
+    Ui.End();
+    return 0;
+}
+
+foreach (string folder in placements.Select(p => p.Folder).Distinct())
+    Directory.CreateDirectory(folder);
+
+int failures = 0;
+
+Ui.Track(placements, $"[bold green]Moving into {parts} part(s): [/]", placement =>
+{
+    try { Fs.Move(placement.File, Path.Combine(placement.Folder, placement.File)); }
+    catch (Exception ex)
+    {
+        Ui.Line($"[bold red]Could not move {Ui.Esc(placement.File)}: {ex.Message}[/]");
+        failures++;
+    }
+});
+
+if (failures == 0)
+    Ui.Line($"\n[bold green]Success![/] Distributed {mediaFiles.Count} file(s) into " +
+            $"[cyan]{parts}[/] part(s) of about [cyan]{labelMinutes}m[/] each.");
+
+return Ui.Done(failures);
+
+/// The fewest parts worth asking for. One part is a no-op that still has a use -- it
+/// gathers a folder's media into a single labelled folder and leaves the rest behind.
+static int MinParts() => 1;
+
+/// The most parts worth asking for. Chosen so Part_999 is the widest name that can
+/// appear, and so a typo cannot ask for a million folders.
+static int MaxParts() => 999;
