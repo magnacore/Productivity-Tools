@@ -49,7 +49,7 @@ do not have the conda environment activated.
 
 | File | Contents | Included by |
 | --- | --- | --- |
-| `utilities.cs` | `Ui`, `Proc`, `Fs`, `Media`, `Crypto`, `Snd`, `Clip`, `Num`, `Sys`, `PassStore`, `Paths`, `Args` | every program |
+| `utilities.cs` | `Ui`, `Proc`, `Fs`, `Media`, `Crypto`, `Snd`, `Clip`, `Num`, `Sys`, `Term`, `Power`, `Speech`, `Jobs`, `PassStore`, `Paths`, `Preview`, `Args` | every program |
 | `tui.cs` | `Dlg` — modal dialogs | the `-tui` wrappers that need a dialog box |
 
 `#:include` compiles the file into the including program, so **every type
@@ -79,6 +79,7 @@ straight out of this folder, installed or not.
 ```
 audio-process ──────────────► audio-speed-change / audio-volume-change
 media-length-move-tui ──────► media-length-move
+media-length-distribute-tui ► media-length-distribute
 epub-convert-multiple-tui ──► epub-convert-multiple / epub-split
 image-watermark-tui ────────► image-watermark
 directory-file-permission-set-tui ─► directory-file-permission-set
@@ -127,11 +128,21 @@ redirected. The wrappers are:
 | `directory-file-permission-set-tui` | a permission preset | `directory-file-permission-set` |
 | `epub-convert-multiple-tui` | output format and page size | `epub-convert-multiple` / `epub-split` |
 | `file-rename-extension-tui` | the new extension | `file-rename-extension` |
+| `image-convert-tui` | whether to delete the originals | `image-convert` |
 | `image-watermark-tui` | the watermark text | `image-watermark` |
+| `media-combine-tui` | whether to delete the pieces once joined | `media-combine` |
+| `media-length-distribute-tui` | how many parts, sort order | `media-length-distribute` |
 | `media-length-move-tui` | listening hours, sort order | `media-length-move` |
+| `media-length-tag-tui` | the tag to search for | `media-length-tag` |
+| `media-split-equal-tui` | part length, then what to do with the remainder | `media-split-equal` |
 | `mkv-extract-track-tui` | a track number **per file**, after showing `mkvinfo` | `mkv-extract-track` |
+| `ocr-tui` | which of three OCR engines | `image-convert-text` / `ocr-ollama` / `ocr-genai` |
 | `otp-copy-tui` · `password-copy-tui` · `password-show-tui` | which store entry | the matching CLI |
 | `password-generate-tui` | password or seed phrase, and its length | `password-generate` |
+| `pdf-split-tui` | pages per part | `pdf-split` |
+| `text-split-tui` | how large each part should be | `text-split` |
+| `text-to-speech-tui` | cloud or local, and the voice | `text-to-speech` / `text-to-speech-local` |
+| `video-convert-audio-tui` | whether to delete the source videos | `video-convert-audio` |
 | `video-convert-tui` | one of four conversion profiles | `video-convert` |
 | `video-download-tui` | the download profile | `video-download` |
 
@@ -752,6 +763,39 @@ next keyframe after the mark -- asking for 80 produced 83.35, measured.
 
 Measured pieces land within 20 milliseconds of their nominal length -- 40.02 against
 40.00 -- which is AAC's last frame padding the container rather than a cut going astray.
+
+### Sampling a whole video
+
+`video-convert-image` writes one webp per video -- a grid of frames taken from end to
+end of it, sized to the file manager's preview pane, so selecting a video shows you the
+whole video.
+
+**The frames come from the centre of each slice, not its start.** Sampling at zero
+spends a tile on the black frame or studio logo most videos open with, and leaves the
+final slice unrepresented, since the last frame would land at `duration - slice`.
+Centres are symmetric. Checked against a source with a burned-in clock rather than
+reasoned about: 600 seconds in 66 tiles read 00:00:04.6 to 00:09:55.5 at even steps.
+
+**The grid is computed, and its floor is a frame count rather than a shape.** Columns
+come from a minimum tile width, since past a point thumbnails stop being recognisable
+and more of them is worse; rows follow from the video's own aspect. Requiring "at least
+4 columns and 8 rows" suits landscape and falls apart on anything else -- 9:16 phone
+footage forced into 8 rows gets squat landscape tiles, with **each frame shrunk to 67
+pixels inside a 156 pixel box** that is otherwise black. Asking instead for at least 32
+frames lets the shape follow the video: the same pane gives that footage 8x4 of
+correctly shaped tall tiles, and landscape output is unchanged at 6x11.
+
+**Seeking past the last frame is not an error.** A three second clip sampled 66 times
+wants frames 0.045 seconds apart, and its final timestamps fall beyond the last real
+frame at 2.9 -- where ffmpeg exits 0 and writes nothing at all. Only checking the file
+on disk caught it, and without that check a missing tile would have shifted every later
+frame into the wrong cell and still looked plausible. `Media.SpanTimes` now takes a tail
+margin of one frame and repeats the closing frame instead.
+
+**The pane's shape is shared.** `Preview.Width` and `Preview.Height` were written out
+separately in `epub-convert-multiple`, which is how the two would have drifted the first
+time either was tuned. They are unitless on purpose: Calibre is handed PostScript
+points and this is handed pixels, and the rectangle is what they have in common.
 
 ### Waiting for mains
 

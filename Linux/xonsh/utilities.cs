@@ -84,6 +84,33 @@ internal static class Paths
 }
 
 // =============================================================================
+//  Preview — the shape of a page meant to be read in a file manager's preview
+//  pane, rather than printed.
+// =============================================================================
+
+/// The canvas every program targets when its output exists to be glanced at in a
+/// file manager rather than opened.
+///
+/// epub-convert-multiple was the first to need it: a Calibre PDF at the default
+/// print page size is unreadable in a preview pane, so it asks for a small
+/// e-reader-shaped page with large type instead. video-convert-image targets the
+/// same rectangle in pixels, so a contact sheet and a converted book sit side by
+/// side in the same pane at the same size.
+///
+/// The two programs had the numbers written out separately, which is how they
+/// would have drifted apart the first time one of them was tuned. They are here so
+/// that changing the pane changes both.
+///
+/// Unitless on purpose. epub-convert-multiple hands them to ebook-convert as
+/// PostScript points and video-convert-image uses them as pixels; what they have
+/// in common is the rectangle, not the unit.
+internal static class Preview
+{
+    public const int Width = 946;
+    public const int Height = 968;
+}
+
+// =============================================================================
 //  Ui — replaces Python `rich` and `simple_term_menu`.
 // =============================================================================
 internal static class Ui
@@ -2013,6 +2040,196 @@ internal static class Media
             counts[part] = each + (part < leftOver ? 1 : 0);
 
         return counts;
+    }
+
+    /// How to lay a contact sheet out: how many columns and rows fit on the canvas,
+    /// and how big one tile is.
+    ///
+    /// Columns come from `minTileWidth`, because that is the only thing that really
+    /// limits a sheet -- past a point the thumbnails stop being recognisable and more
+    /// of them is worse, not better. So the starting point is the most columns whose
+    /// tiles still clear that floor. Rows then follow from the video's own shape: a
+    /// tile is as tall as the aspect makes it, and as many fit as the canvas is tall.
+    ///
+    /// `minTiles` is a floor on the *count*, not on the grid's shape, and that
+    /// distinction is the whole reason this is not two numbers. Requiring "at least 4
+    /// columns and 8 rows" works for landscape and falls apart on anything else: a
+    /// 9:16 phone video on a 946x968 pane would be forced into 8 rows of squat
+    /// landscape tiles, and each portrait frame would shrink to 67 pixels wide inside
+    /// a 156 pixel box that was mostly black. Asking instead for at least 32 frames
+    /// lets the shape follow the video -- the same pane gives that phone video 8
+    /// columns of 4 tall tiles, correctly shaped and nothing wasted.
+    ///
+    /// When the legible grid is already big enough the loop stops immediately, so the
+    /// common case keeps the largest tiles that clear the floor. Only a video whose
+    /// shape yields too few frames pays for more columns, and it pays in tile size,
+    /// which is the right thing to give up to stay a contact sheet.
+    ///
+    /// The returned tile divides the canvas rather than matching the aspect ratio
+    /// exactly -- it is at least as tall as the aspect needs, so a frame scaled into
+    /// it is letterboxed by a few pixels rather than cropped. Nothing is cut off.
+    ///
+    /// Both tile dimensions come back even. Nothing here strictly requires it, but
+    /// every yuv420 encoder downstream does, and an odd tile is a trap waiting for the
+    /// first caller that writes something other than webp.
+    ///
+    /// Pure, and tested, because it decides whether the sheet is readable at all.
+    public static (int Columns, int Rows, int TileWidth, int TileHeight) ContactGrid(
+        int canvasWidth, int canvasHeight, double aspect, int minTileWidth, int minTiles)
+    {
+        // A canvas or an aspect that makes no sense yields no grid; the caller skips
+        // the file rather than dividing by zero further down.
+        if (canvasWidth <= 0 || canvasHeight <= 0 || aspect <= 0) return (0, 0, 0, 0);
+
+        minTileWidth = Math.Max(2, minTileWidth);
+        minTiles = Math.Max(1, minTiles);
+
+        // A tile cannot be narrower than the two pixels Even() floors at, which caps
+        // how far the search below can go.
+        int mostColumns = Math.Max(1, canvasWidth / 2);
+        int mostRows = Math.Max(1, canvasHeight / 2);
+
+        int columns = Math.Clamp(canvasWidth / minTileWidth, 1, mostColumns);
+        int bestColumns = columns;
+        int bestRows = 1;
+
+        // Narrowing the tiles raises both the column and the row count, so the frame
+        // count only ever grows from here and the first grid that clears minTiles is
+        // also the one with the largest tiles that does.
+        for (; columns <= mostColumns; columns++)
+        {
+            int tileWidth = Even(canvasWidth / columns);
+            if (tileWidth < 2) break;
+
+            double wantedHeight = tileWidth / aspect;
+
+            int rows = wantedHeight >= 1 ? (int)(canvasHeight / wantedHeight) : mostRows;
+            rows = Math.Clamp(rows, 1, mostRows);
+
+            bestColumns = columns;
+            bestRows = rows;
+
+            if (columns * rows >= minTiles) break;
+        }
+
+        return (bestColumns, bestRows,
+                Even(canvasWidth / bestColumns), Even(canvasHeight / bestRows));
+    }
+
+    /// Round down to an even number, with a floor of 2.
+    private static int Even(int value) => value < 2 ? 2 : value - (value % 2);
+
+    /// The timestamps to grab `count` frames at so they span the whole of `duration`.
+    ///
+    /// The centre of each of `count` equal slices, not the start. Starting at zero
+    /// wastes a tile on the black frame or studio logo most videos open with, and
+    /// leaves the final slice unrepresented -- the last frame would land at
+    /// duration - slice rather than near the end. Centres are symmetric: a 600 second
+    /// video in 60 tiles gives 5, 15, 25 ... 595.
+    ///
+    /// `tailMargin` is how far before the end the last usable frame sits, normally one
+    /// frame's worth. Asking ffmpeg to seek past the final frame is not an error: it
+    /// exits 0 and writes nothing at all. That only bites when the video is shorter
+    /// than the sheet is large -- a three second clip sampled 66 times wants frames
+    /// 0.045 seconds apart, and its last two timestamps fall beyond the final frame at
+    /// 2.9 seconds. Clamping repeats the closing frame instead, which is honest: a
+    /// three second clip does not contain 66 distinct moments.
+    ///
+    /// Pure, and tested, because "the frames come from the whole video and not just
+    /// the beginning" is the only thing a contact sheet is really for.
+    public static IReadOnlyList<double> SpanTimes(double duration, int count,
+                                                  double tailMargin = 0)
+    {
+        if (duration <= 0 || count <= 0) return [];
+
+        // Never clamp to a negative time, and never let a nonsense margin collapse
+        // every sample onto zero.
+        double last = Math.Max(0, duration - Math.Max(0, tailMargin));
+
+        double[] times = new double[count];
+        double slice = duration / count;
+
+        for (int i = 0; i < count; i++) times[i] = Math.Min(slice * (i + 0.5), last);
+
+        return times;
+    }
+
+    /// The video's nominal frame rate, or 0 if it cannot be read.
+    ///
+    /// Wanted for one thing only: knowing how far before the end the last frame sits,
+    /// so a sampler does not seek past it. ffprobe gives this as a rational -- "10/1",
+    /// "30000/1001" -- so it is divided rather than parsed as a number.
+    ///
+    /// Zero rather than a guess when it cannot be read. A caller that invents 25 fps
+    /// for a file it knows nothing about would clamp real timestamps away on a slow
+    /// camera's footage; one that gets 0 can decide for itself.
+    public static double FrameRate(string file)
+    {
+        string output = Proc.Capture("ffprobe", "-v", "error", "-select_streams", "v:0",
+                                     "-show_entries", "stream=r_frame_rate",
+                                     "-of", "csv=p=0", file);
+
+        // First token only: a file carrying the same programme twice prints the rate
+        // once per programme, and some print a trailing comma.
+        string first = output.Split([',', '\n', '\r'],
+                                    StringSplitOptions.RemoveEmptyEntries
+                                  | StringSplitOptions.TrimEntries)
+                             .FirstOrDefault() ?? string.Empty;
+
+        string[] parts = first.Split('/', StringSplitOptions.TrimEntries);
+
+        if (parts.Length == 2
+            && double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double num)
+            && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double den)
+            && num > 0 && den > 0)
+            return num / den;
+
+        return double.TryParse(first, NumberStyles.Float, CultureInfo.InvariantCulture,
+                               out double plain) && plain > 0 ? plain : 0;
+    }
+
+    /// The shape of a video's picture as it is meant to be shown, width over height.
+    ///
+    /// The container's display aspect ratio is preferred over the stored pixel
+    /// dimensions, because they disagree on anamorphic footage: AVCHD stores 1440x1080
+    /// and flags it 16:9, and laying a sheet out from 1440/1080 would make every tile
+    /// the wrong shape on exactly the camcorder files this is most useful for.
+    ///
+    /// Falls back to width/height, and then to 16:9, so an unreadable file still
+    /// produces a sensible sheet rather than no sheet.
+    public static double DisplayAspect(string file)
+    {
+        string output = Proc.Capture("ffprobe", "-v", "error", "-select_streams", "v:0",
+                                     "-show_entries", "stream=width,height,display_aspect_ratio",
+                                     "-of", "csv=p=0", file);
+
+        // One field per token, splitting on commas and newlines alike: a file carrying
+        // the same programme twice prints the whole row again, and some print a
+        // trailing comma. Taking the first of each kind is what survives both.
+        string[] fields = output.Split([',', '\n', '\r'],
+                                       StringSplitOptions.RemoveEmptyEntries
+                                     | StringSplitOptions.TrimEntries);
+
+        // "16:9" -- the only field with a colon in it, so it is found by shape rather
+        // than by position, which a missing width would otherwise shift.
+        foreach (string field in fields)
+        {
+            string[] sides = field.Split(':', StringSplitOptions.TrimEntries);
+
+            if (sides.Length == 2
+                && double.TryParse(sides[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double w)
+                && double.TryParse(sides[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double h)
+                && w > 0 && h > 0)
+                return w / h;
+        }
+
+        if (fields.Length >= 2
+            && int.TryParse(fields[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int pw)
+            && int.TryParse(fields[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int ph)
+            && pw > 0 && ph > 0)
+            return pw / (double)ph;
+
+        return 16.0 / 9.0;
     }
 
     /// The pixel dimensions of an image, or (0, 0) if they cannot be read.

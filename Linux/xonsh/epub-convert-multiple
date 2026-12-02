@@ -8,13 +8,17 @@
 //
 // The PDF defaults are a small, e-reader-shaped page with large type, which is
 // what makes the output readable in a file manager's preview pane rather than
-// being a print-shaped document nobody reads on screen.
+// being a print-shaped document nobody reads on screen. The page size is
+// Preview, shared with video-convert-image so a book and a contact sheet fill
+// the same pane identically.
 //
 // https://manual.calibre-ebook.com/generated/en/ebook-convert.html#pdf-output-options
 
 ArgVals a = Jobs.Add(new Args("epub-convert-multiple", "Convert EPUBs to PDF or text")
-    .Opt("-w", "--width", @default: "946", help: "Width of the PDF, in points")
-    .Opt("-l", "--length", @default: "968", help: "Height of the PDF, in points")
+    .Opt("-w", "--width", @default: Preview.Width.ToString(CultureInfo.InvariantCulture),
+         help: "Width of the PDF, in points")
+    .Opt("-l", "--length", @default: Preview.Height.ToString(CultureInfo.InvariantCulture),
+         help: "Height of the PDF, in points")
     .Opt("-f", "--font_size", @default: "32", help: "Font size of the PDF")
     .Opt("-m", "--margin", @default: "10", help: "Margin of the PDF")
     .Opt("-o", "--output_format", @default: "pdf", choices: ["pdf", "txt"],

@@ -1,0 +1,270 @@
+#!/bin/sh
+//bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
+#:package Spectre.Console@0.57.2
+#:property Configuration=Release
+#:include utilities.cs
+
+// Turn videos into contact sheets: one webp per video, a grid of frames taken from
+// end to end of it.
+//
+// What it is for is deciding whether to watch something, or finding the part of it
+// you want, without opening it. The sheet is the size of the file manager's preview
+// pane (Preview.Width x Preview.Height, the same rectangle epub-convert-multiple
+// targets), so selecting the video shows you the whole video.
+//
+// The frames span the entire duration, which is the whole point -- a sheet of the
+// first thirty seconds tells you nothing a thumbnail does not. A two hour film in the
+// default 6x11 grid is sampled every 109 seconds.
+//
+// The grid is computed rather than fixed. More frames is better until they stop being
+// recognisable, so the columns come from a minimum tile width and the rows from the
+// video's own shape. On the default pane a 16:9 video gives 6x11, 66 frames; the same
+// pane gives a 9:16 phone video 8x4, because a wide grid of tall tiles is what fits
+// that shape. Forcing a row count on both is what produces the mostly black tiles
+// this avoids.
+
+ArgVals a = new Args("video-convert-image", "Convert videos to contact sheet images")
+    .Opt("-w", "--width", @default: Preview.Width.ToString(CultureInfo.InvariantCulture),
+         help: "Width of the sheet, in pixels")
+    .Opt("-l", "--length", @default: Preview.Height.ToString(CultureInfo.InvariantCulture),
+         help: "Height of the sheet, in pixels")
+    .Opt("-t", "--min-tile", @default: "150",
+         help: "Smallest tile width worth producing, in pixels. Lower means more frames.")
+    .Opt("-c", "--columns", @default: "0", help: "Force a column count instead of computing one")
+    .Opt("-r", "--rows", @default: "0", help: "Force a row count instead of computing one")
+    .Opt("-g", "--gutter", @default: "2", help: "Blank pixels between tiles. 0 for none.")
+    .Opt("-q", "--quality", @default: "80", help: "webp quality, 0 to 100")
+    .Flag("-f", "--force", help: "Overwrite an existing sheet")
+    .Flag("-n", "--dry-run", help: "Show the grid that would be used without writing anything")
+    .Rest("files", min: 1, help: "Videos to make sheets of")
+    .Parse(args);
+
+int canvasWidth = a.Int("width");
+int canvasHeight = a.Int("length");
+int minTileWidth = a.Int("min-tile");
+int forcedColumns = a.Int("columns");
+int forcedRows = a.Int("rows");
+int gutter = Math.Max(0, a.Int("gutter"));
+int quality = Math.Clamp(a.Int("quality"), 0, 100);
+bool force = a.Flag("force");
+bool dryRun = a.Flag("dry-run");
+
+if (canvasWidth < MinCanvas() || canvasHeight < MinCanvas())
+{
+    Ui.Warn($"The sheet must be at least {MinCanvas()}x{MinCanvas()}; got {canvasWidth}x{canvasHeight}.");
+    return 1;
+}
+
+IReadOnlyList<string> allFiles = Fs.SortedFiles(a.Rest);
+
+List<string> videos = [.. allFiles.Where(Fs.IsVideo)];
+
+foreach (string skipped in allFiles.Where(file => !Fs.IsVideo(file)))
+    Ui.Warn($"Skipping {skipped}: this makes sheets of videos.");
+
+if (videos.Count == 0) return Ui.NoFiles("No videos selected!");
+
+Ui.Begin($"Making {videos.Count} contact sheet(s) at {canvasWidth}x{canvasHeight}");
+
+int failures = 0;
+
+// Videos one at a time, frames within a video in parallel. The cost here is entirely
+// the seeks -- one ffmpeg fork per frame, sixty of them for a default sheet -- and
+// they are independent, so that is where the parallelism belongs. Running whole videos
+// at once instead would just make each sheet's bar sit still for longer.
+Ui.Track2(videos, $"[bold cyan]{Ui.Esc(Ui.FitDescription($"{videos.Count} video(s):"))}[/]",
+          (string video, Func<string, int, Action<double>> addBar) =>
+{
+    string output = Fs.SplitExt(Path.GetFileName(video)).Name + ".webp";
+    string outputPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(video)) ?? ".", output);
+
+    // Read before replacing. The sheet is named after the video with the extension
+    // swapped, so a folder holding "holiday.mp4" and a "holiday.webp" that came from
+    // somewhere else would lose the second one without this.
+    if (File.Exists(outputPath) && !force && !dryRun)
+    {
+        Ui.Warn($"Skipping {video}: {output} already exists. Use --force to replace it.");
+        return;
+    }
+
+    double duration = Media.Duration(video);
+
+    if (duration <= 0)
+    {
+        Ui.Line($"[bold red]Could not read a duration from {Ui.Esc(video)}, so it cannot be sampled.[/]");
+        Snd.Error();
+        Interlocked.Increment(ref failures);
+        return;
+    }
+
+    double aspect = Media.DisplayAspect(video);
+
+    (int columns, int rows, int tileWidth, int tileHeight) =
+        Media.ContactGrid(canvasWidth, canvasHeight, aspect, minTileWidth, MinTiles());
+
+    // A forced count overrides one axis without disturbing the other's arithmetic:
+    // the tile has to be resized to match, or the grid would not fill the canvas.
+    // Capped at half the canvas, since a tile cannot be narrower than two pixels.
+    if (forcedColumns > 0)
+    {
+        columns = Math.Clamp(forcedColumns, 1, Math.Max(1, canvasWidth / 2));
+        tileWidth = EvenDown(canvasWidth / columns);
+    }
+
+    if (forcedRows > 0)
+    {
+        rows = Math.Clamp(forcedRows, 1, Math.Max(1, canvasHeight / 2));
+        tileHeight = EvenDown(canvasHeight / rows);
+    }
+
+    if (columns <= 0 || rows <= 0)
+    {
+        Ui.Line($"[bold red]No usable grid for {Ui.Esc(video)} at {canvasWidth}x{canvasHeight}.[/]");
+        Snd.Error();
+        Interlocked.Increment(ref failures);
+        return;
+    }
+
+    // The gutter is taken out of the tile rather than added between tiles, so the
+    // grid arithmetic above does not have to know about it: each frame is scaled into
+    // a slightly smaller box and padded back out to full tile size, which leaves a
+    // black border whose two halves meet the neighbouring tile's to form the gutter.
+    // tile= has padding and margin options that would do this, but they grow the
+    // assembled image past the canvas and the sheet would no longer be the size asked
+    // for.
+    (int Width, int Height) inner =
+        (Math.Max(2, tileWidth - gutter), Math.Max(2, tileHeight - gutter));
+
+    // How far before the end the final frame sits. Seeking past it is not an error --
+    // ffmpeg exits 0 and writes nothing -- so the sampler is told where to stop rather
+    // than left to discover it as two missing tiles. A rate that cannot be read gives
+    // no margin, which is the behaviour of a video long enough for it not to matter.
+    double frameRate = Media.FrameRate(video);
+    double tailMargin = frameRate > 0 ? 1.0 / frameRate : 0;
+
+    IReadOnlyList<double> times = Media.SpanTimes(duration, columns * rows, tailMargin);
+
+    if (dryRun)
+    {
+        Ui.Line($"[cyan]{Ui.Esc(output)}[/]  [dim]{columns}x{rows} = {times.Count} frames, "
+              + $"tile {tileWidth}x{tileHeight}, every {Media.Hms(duration / times.Count)} "
+              + $"of {Media.Hms(duration)}[/]");
+        return;
+    }
+
+    Action<double> advance = addBar(
+        $"[bold cyan]{Ui.Esc(Ui.FitDescription($"{output}: {columns}x{rows}"))}[/]",
+        times.Count + 1);
+
+    // One directory per video, deleted in the finally below. Fs.TempDirectory also
+    // registers it for removal on SIGINT and friends, so an interrupted run does not
+    // leave sixty PNGs behind -- $TMPDIR is tmpfs here, which is to say RAM.
+    DirectoryInfo frames = Fs.TempDirectory("video-convert-image-");
+
+    try
+    {
+        int grabbed = 0;
+
+        Parallel.For(0, times.Count,
+            new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount },
+            index =>
+            {
+                string tile = Path.Combine(frames.FullName,
+                    $"t{index.ToString("D5", CultureInfo.InvariantCulture)}.png");
+
+                // Seeking before -i rather than after: input seeking jumps to the
+                // keyframe and decodes forward from there, which is the difference
+                // between a tenth of a second and decoding two hours of film to reach
+                // the last tile.
+                //
+                // Scaled and padded here rather than at assembly time so that every
+                // tile is already the same size -- tile= needs that, and doing it per
+                // frame means an unusual one cannot shift the whole grid.
+                int code = Proc.Run("ffmpeg",
+                [
+                    "-nostdin", "-v", "error",
+                    "-ss", times[index].ToString("0.###", CultureInfo.InvariantCulture),
+                    "-i", video,
+                    "-frames:v", "1",
+                    "-vf", $"scale={inner.Width}:{inner.Height}:force_original_aspect_ratio=decrease,"
+                         + $"pad={tileWidth}:{tileHeight}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+                    "-y", tile,
+                ], quiet: true);
+
+                // Checked on disk, not by exit code. ffmpeg reports success and writes
+                // nothing often enough that the artifact is the only honest evidence --
+                // and here a missing tile would silently shift every later frame into
+                // the wrong cell, because tile= fills the grid in input order.
+                if (code == 0 && File.Exists(tile) && new FileInfo(tile).Length > 0)
+                    Interlocked.Increment(ref grabbed);
+
+                advance(1);
+            });
+
+        if (grabbed != times.Count)
+        {
+            Ui.Line($"[bold red]Only {grabbed} of {times.Count} frames came out of "
+                  + $"{Ui.Esc(video)}, so the sheet would be wrong.[/]");
+            Snd.Error();
+            Interlocked.Increment(ref failures);
+            return;
+        }
+
+        // The grid assembled, then padded out to the exact canvas: tiles rarely divide
+        // it evenly, and the few pixels left over become an even border rather than a
+        // sheet that is 936 wide when it was asked for 946.
+        int code2 = Proc.Run("ffmpeg",
+        [
+            "-nostdin", "-v", "error",
+            "-framerate", "1",
+            "-i", Path.Combine(frames.FullName, "t%05d.png"),
+            "-vf", $"tile={columns}x{rows},"
+                 + $"pad={canvasWidth}:{canvasHeight}:(ow-iw)/2:(oh-ih)/2:color=black",
+            "-frames:v", "1",
+            "-c:v", "libwebp",
+            "-quality", quality.ToString(CultureInfo.InvariantCulture),
+            "-y", outputPath,
+        ], quiet: true);
+
+        advance(1);
+
+        if (code2 != 0 || !File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
+        {
+            Ui.Line($"[bold red]Could not assemble the sheet for {Ui.Esc(video)}.[/]");
+            Snd.Error();
+            Interlocked.Increment(ref failures);
+            return;
+        }
+
+        // The sheet keeps the video's date, so a listing sorted by date pairs them up.
+        Fs.CopyTimestamp(video, outputPath);
+
+        Ui.Line($"[bold green]{Ui.Esc(output)}[/] [dim]{columns}x{rows}, {times.Count} frames "
+              + $"across {Media.Hms(duration)}[/]");
+    }
+    finally
+    {
+        Fs.DeleteTempDirectory(frames);
+    }
+}, maxParallel: 1);
+
+if (dryRun) Ui.Line("\n[bold yellow]Dry run:[/] nothing was written.");
+
+return Ui.Done(failures);
+
+/// Round down to an even number, with a floor of 2. Matches what ContactGrid does to
+/// its own tiles, so a forced grid comes out the same shape as a computed one -- every
+/// yuv420 encoder downstream wants even dimensions.
+static int EvenDown(int value) => value < 2 ? 2 : value - (value % 2);
+
+/// The smallest canvas worth asking for. Below this the minimum grid cannot hold a
+/// tile even two pixels wide.
+static int MinCanvas() => 64;
+
+/// The fewest frames worth calling a contact sheet. Fewer than this and a thumbnail
+/// would have told you as much.
+///
+/// A count rather than a 4x8 grid, so that the shape can follow the video: a portrait
+/// phone video reaches the same 32 frames as 8 columns of 4, where forcing 8 rows on
+/// it would have left every frame in a mostly black box.
+static int MinTiles() => 32;
