@@ -2,7 +2,7 @@
 //bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
 #:package Spectre.Console@0.57.2
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // Copy the live dotfiles and configs into the Productivity-Tools repository, so
 // they can be committed from there.

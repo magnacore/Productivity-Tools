@@ -2,7 +2,7 @@
 //  utilities.cs — shared library for the C# productivity suite.
 //
 //  Every script pulls this in with:
-//      #:include utilities.cs
+//      #:include lib/utilities.cs
 //
 //  `#:include` adds this file as a Compile item in the SAME compilation as the
 //  including script. That means every type mentioned anywhere in here must
@@ -36,6 +36,7 @@ global using System.Text;
 
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 // =============================================================================
@@ -1948,290 +1949,6 @@ internal static class Media
         return cuts;
     }
 
-    /// How many files from an ordered list belong in each of `parts` groups, so that
-    /// every group holds roughly the same amount of playing time.
-    ///
-    /// Returns one count per part, in order, summing to durations.Count. Empty when
-    /// the request cannot be honoured: no files, no parts, or more parts than files --
-    /// an empty folder is worse than no folder, so the caller refuses rather than
-    /// producing one.
-    ///
-    /// The order of the list is kept. These are folders to listen through, and a
-    /// bin-packing solution that balanced them perfectly would scatter a series out of
-    /// sequence to do it. Playing order is worth more here than a few seconds of
-    /// balance, so a part is always a contiguous run.
-    ///
-    /// Each boundary falls where it does by the midpoint rule: the file that straddles
-    /// an ideal boundary joins whichever side it is mostly on. Filling each part until
-    /// it passes the target instead would push every overshoot onto the parts after
-    /// it, and the error would compound -- seven parts of a 100 minute folder came out
-    /// 15, 15, 15, 15, 15, 15, 10 that way, with the shortfall all landing on the last
-    /// one. Choosing the nearer boundary lets a part come in under the target as
-    /// easily as over, so the errors cancel instead of accumulating.
-    ///
-    /// Two things are guaranteed whatever the durations are: every part gets at least
-    /// one file, and every file is placed exactly once. The reservation below is what
-    /// buys the first -- without it a single very long file at the front could swallow
-    /// enough of the list to starve the parts behind it.
-    ///
-    /// Pure, and tested, because it decides where a folder's files end up.
-    public static IReadOnlyList<int> Distribute(IReadOnlyList<double> durations, int parts)
-    {
-        if (durations is null || durations.Count == 0) return [];
-        if (parts <= 0 || parts > durations.Count) return [];
-
-        double total = 0;
-        foreach (double duration in durations) total += Math.Max(0, duration);
-
-        // Nothing readable to weigh by -- every duration came back zero or negative,
-        // which is what ffprobe gives for a file it cannot open. Splitting evenly by
-        // count is the only honest answer, and it beats dropping everything into the
-        // first part, which is what the arithmetic below would do with a zero target.
-        if (total <= 0) return EvenByCount(durations.Count, parts);
-
-        double target = total / parts;
-
-        int[] counts = new int[parts];
-        int index = 0;
-        double running = 0;
-
-        for (int part = 0; part < parts; part++)
-        {
-            // One file has to be held back for each part still to come, or a greedy
-            // early part leaves a later one empty.
-            int remainingParts = parts - part - 1;
-            int mostTakeable = durations.Count - index - remainingParts;
-
-            // Where this part would end if every part were exactly average. Measured
-            // from the start rather than from the previous boundary so that an
-            // overshoot is corrected by the next part instead of inherited by it.
-            double boundary = target * (part + 1);
-
-            int taken = 0;
-
-            while (taken < mostTakeable)
-            {
-                double next = Math.Max(0, durations[index]);
-
-                // The first file goes in unconditionally: a part must not be empty,
-                // however long that file is.
-                if (taken > 0 && running + (next / 2) > boundary) break;
-
-                running += next;
-                index++;
-                taken++;
-            }
-
-            counts[part] = taken;
-        }
-
-        return counts;
-    }
-
-    /// Split a count of items into parts as evenly as whole numbers allow, with the
-    /// larger parts first.
-    private static int[] EvenByCount(int items, int parts)
-    {
-        int[] counts = new int[parts];
-        int each = items / parts;
-        int leftOver = items % parts;
-
-        for (int part = 0; part < parts; part++)
-            counts[part] = each + (part < leftOver ? 1 : 0);
-
-        return counts;
-    }
-
-    /// How to lay a contact sheet out: how many columns and rows fit on the canvas,
-    /// and how big one tile is.
-    ///
-    /// Columns come from `minTileWidth`, because that is the only thing that really
-    /// limits a sheet -- past a point the thumbnails stop being recognisable and more
-    /// of them is worse, not better. So the starting point is the most columns whose
-    /// tiles still clear that floor. Rows then follow from the video's own shape: a
-    /// tile is as tall as the aspect makes it, and as many fit as the canvas is tall.
-    ///
-    /// `minTiles` is a floor on the *count*, not on the grid's shape, and that
-    /// distinction is the whole reason this is not two numbers. Requiring "at least 4
-    /// columns and 8 rows" works for landscape and falls apart on anything else: a
-    /// 9:16 phone video on a 946x968 pane would be forced into 8 rows of squat
-    /// landscape tiles, and each portrait frame would shrink to 67 pixels wide inside
-    /// a 156 pixel box that was mostly black. Asking instead for at least 32 frames
-    /// lets the shape follow the video -- the same pane gives that phone video 8
-    /// columns of 4 tall tiles, correctly shaped and nothing wasted.
-    ///
-    /// When the legible grid is already big enough the loop stops immediately, so the
-    /// common case keeps the largest tiles that clear the floor. Only a video whose
-    /// shape yields too few frames pays for more columns, and it pays in tile size,
-    /// which is the right thing to give up to stay a contact sheet.
-    ///
-    /// The returned tile divides the canvas rather than matching the aspect ratio
-    /// exactly -- it is at least as tall as the aspect needs, so a frame scaled into
-    /// it is letterboxed by a few pixels rather than cropped. Nothing is cut off.
-    ///
-    /// Both tile dimensions come back even. Nothing here strictly requires it, but
-    /// every yuv420 encoder downstream does, and an odd tile is a trap waiting for the
-    /// first caller that writes something other than webp.
-    ///
-    /// Pure, and tested, because it decides whether the sheet is readable at all.
-    public static (int Columns, int Rows, int TileWidth, int TileHeight) ContactGrid(
-        int canvasWidth, int canvasHeight, double aspect, int minTileWidth, int minTiles)
-    {
-        // A canvas or an aspect that makes no sense yields no grid; the caller skips
-        // the file rather than dividing by zero further down.
-        if (canvasWidth <= 0 || canvasHeight <= 0 || aspect <= 0) return (0, 0, 0, 0);
-
-        minTileWidth = Math.Max(2, minTileWidth);
-        minTiles = Math.Max(1, minTiles);
-
-        // A tile cannot be narrower than the two pixels Even() floors at, which caps
-        // how far the search below can go.
-        int mostColumns = Math.Max(1, canvasWidth / 2);
-        int mostRows = Math.Max(1, canvasHeight / 2);
-
-        int columns = Math.Clamp(canvasWidth / minTileWidth, 1, mostColumns);
-        int bestColumns = columns;
-        int bestRows = 1;
-
-        // Narrowing the tiles raises both the column and the row count, so the frame
-        // count only ever grows from here and the first grid that clears minTiles is
-        // also the one with the largest tiles that does.
-        for (; columns <= mostColumns; columns++)
-        {
-            int tileWidth = Even(canvasWidth / columns);
-            if (tileWidth < 2) break;
-
-            double wantedHeight = tileWidth / aspect;
-
-            int rows = wantedHeight >= 1 ? (int)(canvasHeight / wantedHeight) : mostRows;
-            rows = Math.Clamp(rows, 1, mostRows);
-
-            bestColumns = columns;
-            bestRows = rows;
-
-            if (columns * rows >= minTiles) break;
-        }
-
-        return (bestColumns, bestRows,
-                Even(canvasWidth / bestColumns), Even(canvasHeight / bestRows));
-    }
-
-    /// Round down to an even number, with a floor of 2.
-    private static int Even(int value) => value < 2 ? 2 : value - (value % 2);
-
-    /// The timestamps to grab `count` frames at so they span the whole of `duration`.
-    ///
-    /// The centre of each of `count` equal slices, not the start. Starting at zero
-    /// wastes a tile on the black frame or studio logo most videos open with, and
-    /// leaves the final slice unrepresented -- the last frame would land at
-    /// duration - slice rather than near the end. Centres are symmetric: a 600 second
-    /// video in 60 tiles gives 5, 15, 25 ... 595.
-    ///
-    /// `tailMargin` is how far before the end the last usable frame sits, normally one
-    /// frame's worth. Asking ffmpeg to seek past the final frame is not an error: it
-    /// exits 0 and writes nothing at all. That only bites when the video is shorter
-    /// than the sheet is large -- a three second clip sampled 66 times wants frames
-    /// 0.045 seconds apart, and its last two timestamps fall beyond the final frame at
-    /// 2.9 seconds. Clamping repeats the closing frame instead, which is honest: a
-    /// three second clip does not contain 66 distinct moments.
-    ///
-    /// Pure, and tested, because "the frames come from the whole video and not just
-    /// the beginning" is the only thing a contact sheet is really for.
-    public static IReadOnlyList<double> SpanTimes(double duration, int count,
-                                                  double tailMargin = 0)
-    {
-        if (duration <= 0 || count <= 0) return [];
-
-        // Never clamp to a negative time, and never let a nonsense margin collapse
-        // every sample onto zero.
-        double last = Math.Max(0, duration - Math.Max(0, tailMargin));
-
-        double[] times = new double[count];
-        double slice = duration / count;
-
-        for (int i = 0; i < count; i++) times[i] = Math.Min(slice * (i + 0.5), last);
-
-        return times;
-    }
-
-    /// The video's nominal frame rate, or 0 if it cannot be read.
-    ///
-    /// Wanted for one thing only: knowing how far before the end the last frame sits,
-    /// so a sampler does not seek past it. ffprobe gives this as a rational -- "10/1",
-    /// "30000/1001" -- so it is divided rather than parsed as a number.
-    ///
-    /// Zero rather than a guess when it cannot be read. A caller that invents 25 fps
-    /// for a file it knows nothing about would clamp real timestamps away on a slow
-    /// camera's footage; one that gets 0 can decide for itself.
-    public static double FrameRate(string file)
-    {
-        string output = Proc.Capture("ffprobe", "-v", "error", "-select_streams", "v:0",
-                                     "-show_entries", "stream=r_frame_rate",
-                                     "-of", "csv=p=0", file);
-
-        // First token only: a file carrying the same programme twice prints the rate
-        // once per programme, and some print a trailing comma.
-        string first = output.Split([',', '\n', '\r'],
-                                    StringSplitOptions.RemoveEmptyEntries
-                                  | StringSplitOptions.TrimEntries)
-                             .FirstOrDefault() ?? string.Empty;
-
-        string[] parts = first.Split('/', StringSplitOptions.TrimEntries);
-
-        if (parts.Length == 2
-            && double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double num)
-            && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double den)
-            && num > 0 && den > 0)
-            return num / den;
-
-        return double.TryParse(first, NumberStyles.Float, CultureInfo.InvariantCulture,
-                               out double plain) && plain > 0 ? plain : 0;
-    }
-
-    /// The shape of a video's picture as it is meant to be shown, width over height.
-    ///
-    /// The container's display aspect ratio is preferred over the stored pixel
-    /// dimensions, because they disagree on anamorphic footage: AVCHD stores 1440x1080
-    /// and flags it 16:9, and laying a sheet out from 1440/1080 would make every tile
-    /// the wrong shape on exactly the camcorder files this is most useful for.
-    ///
-    /// Falls back to width/height, and then to 16:9, so an unreadable file still
-    /// produces a sensible sheet rather than no sheet.
-    public static double DisplayAspect(string file)
-    {
-        string output = Proc.Capture("ffprobe", "-v", "error", "-select_streams", "v:0",
-                                     "-show_entries", "stream=width,height,display_aspect_ratio",
-                                     "-of", "csv=p=0", file);
-
-        // One field per token, splitting on commas and newlines alike: a file carrying
-        // the same programme twice prints the whole row again, and some print a
-        // trailing comma. Taking the first of each kind is what survives both.
-        string[] fields = output.Split([',', '\n', '\r'],
-                                       StringSplitOptions.RemoveEmptyEntries
-                                     | StringSplitOptions.TrimEntries);
-
-        // "16:9" -- the only field with a colon in it, so it is found by shape rather
-        // than by position, which a missing width would otherwise shift.
-        foreach (string field in fields)
-        {
-            string[] sides = field.Split(':', StringSplitOptions.TrimEntries);
-
-            if (sides.Length == 2
-                && double.TryParse(sides[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double w)
-                && double.TryParse(sides[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double h)
-                && w > 0 && h > 0)
-                return w / h;
-        }
-
-        if (fields.Length >= 2
-            && int.TryParse(fields[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int pw)
-            && int.TryParse(fields[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int ph)
-            && pw > 0 && ph > 0)
-            return pw / (double)ph;
-
-        return 16.0 / 9.0;
-    }
-
     /// The pixel dimensions of an image, or (0, 0) if they cannot be read.
     ///
     /// Only the first frame is asked for. Without the [0] a multi-frame file -- an
@@ -2649,237 +2366,6 @@ internal static class Media
 }
 
 // =============================================================================
-//  Crypto — the Vigenère and ROT helpers behind the clipboard scripts.
-//  These are toys for casual obfuscation, not security primitives.
-// =============================================================================
-//  Power — whether the machine is on mains, and holding work while it is not.
-//
-//  A long encode on battery flattens a laptop. HandBrake pauses for this, and
-//  the same thing is worth having here: a folder of video can take hours.
-//
-//  Suspending is genuinely free rather than a throttle. Measured on a real VP9
-//  encode stopped and resumed twice: zero CPU ticks while stopped, and output
-//  byte-identical to the uninterrupted run, same size and same md5.
-// =============================================================================
-internal static class Power
-{
-    /// Send a signal to a process. .NET cannot: Process.Kill is SIGKILL and nothing
-    /// else, and stopping an encoder needs SIGSTOP.
-    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
-    private static extern int kill(int pid, int sig);
-
-    private const int Sigstop = 19;
-    private const int Sigcont = 18;
-
-    /// Whether the machine is running on mains.
-    ///
-    /// Read straight from sysfs rather than through upower or a bus call: it is one
-    /// small file, it needs nothing installed, and it is readable in every context
-    /// this runs in, including from a file manager with no session bus.
-    ///
-    /// True when there is no mains supply at all, which is a desktop. Nothing should
-    /// pause on a machine that has no battery to flatten.
-    ///
-    /// `root` exists so this can be tested against a directory of fixtures.
-    public static bool OnMains(string root = "/sys/class/power_supply")
-    {
-        // Only a supply that positively says it is unplugged counts against mains.
-        // Everything else -- no mains entry, an entry that will not say, a tree that
-        // cannot be read -- comes out as mains, because the two mistakes are not the
-        // same size. Pausing when the machine is really plugged in stalls a job the
-        // user asked for and never resumes it; carrying on when it is really unplugged
-        // costs some battery and is what the program did before any of this existed.
-        bool sawUnplugged = false;
-
-        try
-        {
-            foreach (string supply in Directory.EnumerateDirectories(root))
-            {
-                string type = ReadLine(Path.Combine(supply, "type"));
-                if (!string.Equals(type, "Mains", StringComparison.Ordinal)) continue;
-
-                string online = ReadLine(Path.Combine(supply, "online"));
-
-                if (online == "1") return true;
-                if (online == "0") sawUnplugged = true;
-            }
-        }
-        catch (Exception ex) when (Fs.IsExpectedIoFailure(ex))
-        {
-            return true;
-        }
-
-        return !sawUnplugged;
-    }
-
-    private static string ReadLine(string file)
-    {
-        try
-        {
-            return File.Exists(file) ? File.ReadAllText(file).Trim() : string.Empty;
-        }
-        catch (Exception ex) when (Fs.IsExpectedIoFailure(ex))
-        {
-            return string.Empty;
-        }
-    }
-
-    /// Every descendant of this process whose name matches, found by walking the
-    /// children lists the kernel already keeps.
-    ///
-    /// Descendants and not the process group: signalling the group would stop this
-    /// program too, and then nothing would be left running to start it again.
-    public static List<int> Descendants(string name)
-    {
-        List<int> found = [];
-        Queue<int> pending = new();
-
-        pending.Enqueue(Environment.ProcessId);
-
-        while (pending.Count > 0)
-        {
-            int pid = pending.Dequeue();
-
-            foreach (int child in ChildrenOf(pid))
-            {
-                pending.Enqueue(child);
-
-                if (string.Equals(ReadLine($"/proc/{child}/comm"), name, StringComparison.Ordinal))
-                    found.Add(child);
-            }
-        }
-
-        return found;
-    }
-
-    private static IEnumerable<int> ChildrenOf(int pid)
-    {
-        string tasks = $"/proc/{pid}/task";
-
-        if (!Directory.Exists(tasks)) yield break;
-
-        foreach (string task in Directory.EnumerateDirectories(tasks))
-        {
-            string listing = ReadLine(Path.Combine(task, "children"));
-
-            foreach (string piece in listing.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (int.TryParse(piece, NumberStyles.Integer, CultureInfo.InvariantCulture,
-                                 out int child))
-                {
-                    yield return child;
-                }
-            }
-        }
-    }
-
-    /// Stop or resume every matching descendant. Returns how many were signalled.
-    public static int Signal(string name, bool stop)
-    {
-        int signalled = 0;
-
-        foreach (int pid in Descendants(name))
-        {
-            if (kill(pid, stop ? Sigstop : Sigcont) == 0) signalled++;
-        }
-
-        return signalled;
-    }
-}
-
-/// Holds a long job while the machine is on battery, and lets it go again on mains.
-///
-/// The encoders are suspended rather than killed, so nothing is lost and nothing is
-/// repeated: a stopped encode resumes exactly where it was, which was measured to
-/// produce a byte-identical file.
-///
-/// Resuming on the way out is the part that matters, and it covers signals as well as
-/// a normal exit, because .NET does not raise ProcessExit when one terminates the
-/// process. The kernel does rescue a suspended orphan on its own -- an orphaned
-/// process group with a stopped member is sent SIGHUP then SIGCONT, which was
-/// confirmed -- but that only applies while the group stays in its session, and
-/// leaving a 400 MB encoder suspended on a rule nobody reads is not a plan.
-internal sealed class BatteryGuard : IDisposable
-{
-    private readonly string _name;
-    private readonly Timer _timer;
-    private readonly List<PosixSignalRegistration> _signals = [];
-    private bool _held;
-
-    private BatteryGuard(string name, TimeSpan every)
-    {
-        _name = name;
-
-        // Checked on a timer rather than watched for an event: sysfs gives no usable
-        // notification without a bus connection, and a file read every few seconds
-        // costs nothing beside a video encode.
-        _timer = new Timer(_ => Check(), null, every, every);
-
-        foreach (PosixSignal signal in (PosixSignal[])
-                 [PosixSignal.SIGINT, PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGQUIT])
-        {
-            _signals.Add(PosixSignalRegistration.Create(signal, _ => Release()));
-        }
-
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => Release();
-    }
-
-    /// Start watching. Returns null when there is nothing to watch for, so the caller
-    /// can say so once rather than checking forever on a desktop.
-    public static BatteryGuard? Start(string processName, TimeSpan every)
-        => Power.OnMains() && !HasBattery() ? null : new BatteryGuard(processName, every);
-
-    private static bool HasBattery()
-    {
-        try
-        {
-            return Directory.EnumerateDirectories("/sys/class/power_supply")
-                            .Any(supply => File.Exists(Path.Combine(supply, "capacity")));
-        }
-        catch (Exception ex) when (Fs.IsExpectedIoFailure(ex))
-        {
-            return false;
-        }
-    }
-
-    private void Check()
-    {
-        bool shouldHold = !Power.OnMains();
-
-        if (shouldHold == _held) return;
-
-        // Set before signalling, so a release racing in from a signal handler cannot
-        // decide there is nothing to release.
-        _held = shouldHold;
-
-        int count = Power.Signal(_name, stop: shouldHold);
-
-        Ui.Line(shouldHold
-            ? $"[yellow]On battery: paused {count} encode(s). They resume on mains.[/]"
-            : $"[green]Back on mains: resumed {count} encode(s).[/]");
-    }
-
-    /// Let everything go, whatever state it was in. Safe to call more than once, and
-    /// safe to call when nothing was ever held.
-    private void Release()
-    {
-        if (!_held) return;
-
-        _held = false;
-        Power.Signal(_name, stop: false);
-    }
-
-    public void Dispose()
-    {
-        _timer.Dispose();
-
-        foreach (PosixSignalRegistration registration in _signals) registration.Dispose();
-
-        Release();
-    }
-}
-
-// =============================================================================
 //  Speech — preparing text to be read aloud.
 //
 //  Shared by text-to-speech, which sends it to Google, and text-to-speech-local,
@@ -3010,6 +2496,189 @@ internal static class Speech
 
 }
 
+// =============================================================================
+//  Ollama — language models running on this machine.
+//
+//  Three programs talk to the same local server: ocr-ollama reads images,
+//  text-to-speech-local speaks text, file-folder-rename reads filenames. What they
+//  share lives here -- where the server is, how a request is written and sent, how its
+//  two different error shapes are read, and the /api/generate call two of them make.
+//  A route only one program uses stays in that program, built on Post.
+//
+//  Nothing leaves the machine and nothing is billed, which is why a program may send
+//  it every file in a folder without a second thought.
+// =============================================================================
+
+/// The local ollama server refused a request, with its own explanation -- a model that
+/// has not been pulled is the usual reason. Distinct from HttpRequestException, which
+/// means the server could not be reached at all.
+internal sealed class OllamaRefusedException : Exception
+{
+    public OllamaRefusedException() { }
+    public OllamaRefusedException(string message) : base(message) { }
+    public OllamaRefusedException(string message, Exception inner) : base(message, inner) { }
+}
+
+internal static class Ollama
+{
+    /// Where ollama listens. A constant rather than a flag: a local service on a fixed
+    /// port, and a wrong value fails at once and says so.
+    public const string BaseUrl = "http://localhost:11434";
+
+    /// A client that will wait `timeout` for an answer.
+    ///
+    /// Each program picks its own, because what counts as slow differs: a page of OCR
+    /// takes ten to twenty seconds, a chunk of speech a few minutes, and the first
+    /// request after a model is chosen also has to load it from disk. HttpClient's
+    /// default of a hundred seconds would abandon work that was going perfectly well.
+    public static HttpClient NewClient(TimeSpan timeout) => new() { Timeout = timeout };
+
+    /// Ask a model to complete a prompt, and return what it wrote.
+    ///
+    /// `images` go to a vision model alongside the prompt. `schema`, when given, is a
+    /// JSON schema that ollama enforces while the reply is decoded, so the reply cannot
+    /// be anything but an object of that shape whichever model writes it. `think`
+    /// switches a reasoning model's thinking on or off; null leaves it to the model's
+    /// own default, and a model that cannot think ignores it either way.
+    ///
+    /// Temperature defaults to zero, because every caller so far is extracting rather
+    /// than writing: the same input should give the same answer twice.
+    ///
+    /// Throws HttpRequestException when the server cannot be reached, and
+    /// OllamaRefusedException, carrying ollama's own message, when it refuses.
+    public static string Generate(HttpClient http, string model, string prompt,
+                                  IReadOnlyList<byte[]>? images = null, string? schema = null,
+                                  bool? think = null, double temperature = 0)
+    {
+        byte[] reply = Post(http, "/api/generate", json =>
+        {
+            json.WriteString("model", model);
+            json.WriteString("prompt", prompt);
+
+            if (images is { Count: > 0 })
+            {
+                json.WriteStartArray("images");
+                foreach (byte[] image in images) json.WriteBase64StringValue(image);
+                json.WriteEndArray();
+            }
+
+            json.WriteBoolean("stream", false);
+
+            if (think is bool thinking) json.WriteBoolean("think", thinking);
+
+            if (schema is not null)
+            {
+                json.WritePropertyName("format");
+                json.WriteRawValue(schema);
+            }
+
+            json.WriteStartObject("options");
+            json.WriteNumber("temperature", temperature);
+            json.WriteEndObject();
+        });
+
+        string body = Encoding.UTF8.GetString(reply);
+
+        using JsonDocument document = Parse(body);
+
+        // A 200 carrying an "error" is a real shape, not a hypothetical: ollama has
+        // answered an unknown model that way.
+        if (document.RootElement.TryGetProperty("error", out JsonElement _))
+            throw new OllamaRefusedException(ErrorMessage(body));
+
+        return document.RootElement.TryGetProperty("response", out JsonElement response)
+               && response.ValueKind == JsonValueKind.String
+            ? response.GetString() ?? string.Empty
+            : throw new InvalidOperationException($"ollama sent no text: {Start(body)}");
+    }
+
+    /// The explanation in an error reply, or the start of whatever arrived.
+    ///
+    /// ollama has two error shapes: its own routes send {"error": "text"}, and the
+    /// OpenAI-shaped ones send {"error": {"message": "text"}}.
+    public static string ErrorMessage(string body)
+    {
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(body);
+
+            if (document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("error", out JsonElement error))
+            {
+                if (error.ValueKind == JsonValueKind.String) return error.GetString() ?? body;
+
+                if (error.ValueKind == JsonValueKind.Object
+                    && error.TryGetProperty("message", out JsonElement message)
+                    && message.ValueKind == JsonValueKind.String)
+                {
+                    return message.GetString() ?? body;
+                }
+
+                return error.ToString();
+            }
+        }
+        catch (JsonException)
+        {
+            // Not JSON, so the raw start of it is the most useful thing to show.
+        }
+
+        return Start(body);
+    }
+
+    /// POST a JSON body to one of ollama's routes, and return the reply's bytes.
+    ///
+    /// `write` fills in the body's fields; the enclosing object is written here. Field
+    /// by field rather than serialised from an object, because reflection based
+    /// serialisation raises trimming warnings and this is exactly what goes over the
+    /// wire.
+    ///
+    /// A reply that is not a success becomes an OllamaRefusedException carrying the
+    /// server's explanation. HttpRequestException means the server was not reached.
+    public static byte[] Post(HttpClient http, string route, Action<Utf8JsonWriter> write)
+    {
+        using MemoryStream buffer = new();
+
+        using (Utf8JsonWriter json = new(buffer))
+        {
+            json.WriteStartObject();
+            write(json);
+            json.WriteEndObject();
+        }
+
+        using ByteArrayContent payload = new(buffer.ToArray());
+        payload.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+
+        using HttpResponseMessage response =
+            http.PostAsync(BaseUrl + route, payload).GetAwaiter().GetResult();
+
+        byte[] body = response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+
+        if (!response.IsSuccessStatusCode)
+            throw new OllamaRefusedException(ErrorMessage(Encoding.UTF8.GetString(body)));
+
+        return body;
+    }
+
+    /// Parse JSON, turning a parse failure into a message that shows what arrived.
+    private static JsonDocument Parse(string text)
+    {
+        try
+        {
+            return JsonDocument.Parse(text);
+        }
+        catch (JsonException)
+        {
+            throw new InvalidOperationException($"ollama sent something that is not JSON: {Start(text)}");
+        }
+    }
+
+    /// The first two hundred characters, which is enough to recognise a reply by.
+    private static string Start(string text) => text.Length > 200 ? text[..200] + "..." : text;
+}
+
+// =============================================================================
+//  Crypto — the Vigenère and ROT helpers behind the clipboard scripts.
+//  These are toys for casual obfuscation, not security primitives.
 // =============================================================================
 internal static class Crypto
 {

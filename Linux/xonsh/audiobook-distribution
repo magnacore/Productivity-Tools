@@ -3,7 +3,7 @@
 #:package Spectre.Console@0.57.2
 #:package ScottPlot@5.1.59
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // Chart how the audiobook library is spread across its numeric prefixes, and drop
 // the image into the capture inbox to be looked at later.

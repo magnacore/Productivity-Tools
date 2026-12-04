@@ -3,7 +3,7 @@
 #:package Spectre.Console@0.57.2
 #:package Google.Apis.Auth@1.71.0
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // Read text out of PDFs and images with Gemini on Vertex AI.
 //

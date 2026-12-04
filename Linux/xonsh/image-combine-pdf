@@ -2,7 +2,7 @@
 //bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
 #:package Spectre.Console@0.57.2
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // Bind a set of images into a single multi-page PDF, one image per page —
 // for turning a folder of scans back into a document.

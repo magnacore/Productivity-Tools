@@ -2,7 +2,7 @@
 //bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
 #:package Spectre.Console@0.57.2
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // Tag each file with how many are left and how far through the set it is:
 //     lecture-03.mkv  ->  lecture-03-007r-030p.mkv

@@ -2,7 +2,7 @@
 //bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
 #:package Spectre.Console@0.57.2
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // Read text aloud using a speech model running on this machine, and save the result
 // as Opus audio in a Matroska container -- .mka, the audio-only Matroska extension,
@@ -22,14 +22,6 @@
 // of audio per character, produced at about 1.7 times realtime, which works out at
 // 0.11 seconds of waiting per character. Ten thousand characters is therefore about
 // ten minutes of audio and twenty minutes of waiting for it.
-
-using System.Net.Http.Headers;
-using System.Text;
-using System.Text.Json;
-
-// Where ollama listens. A constant rather than a flag: this is a local service on a
-// fixed port, and a wrong value here fails immediately and says so.
-const string Endpoint = "http://localhost:11434/v1/audio/speech";
 
 // Characters per request, which is a choice about progress rather than a limit.
 // Bigger chunks mean fewer joins and so fewer places where the voice resets; smaller
@@ -156,13 +148,10 @@ int characters = jobs.Sum(job => job.Chunks.Sum(chunk => chunk.Length));
 Ui.Info($"{jobs.Count} item(s), {jobs.Sum(job => job.Chunks.Count)} request(s), " +
         $"{characters:N0} characters. Expect roughly {Estimate(characters)}.");
 
-using HttpClient http = new()
-{
-    // Generous, because it has to be. A chunk of two thousand characters takes a few
-    // minutes on this machine, and the default hundred seconds would abandon work
-    // that was going perfectly well.
-    Timeout = TimeSpan.FromMinutes(30),
-};
+// Generous, because it has to be. A chunk of two thousand characters takes a few
+// minutes on this machine, and the default hundred seconds would abandon work that
+// was going perfectly well.
+using HttpClient http = Ollama.NewClient(TimeSpan.FromMinutes(30));
 
 Ui.Track2(jobs, $"[bold cyan]{Ui.Esc(Ui.FitDescription($"Speaking {jobs.Count} item(s):"))}[/]",
           (Job job, Func<string, int, Action<double>> addBar) =>
@@ -260,70 +249,31 @@ static string Estimate(int characters)
 
 /// Ask the local service to speak one chunk, and hand back the audio it returns.
 ///
-/// The failure worth catching is a refusal, because the service answers one with a
-/// perfectly valid JSON body and a 400 rather than anything that looks like audio.
-/// Writing that to a .wav would leave a file that is not audio at all and says so
-/// only when something tries to play it.
+/// Through ollama's OpenAI-shaped route, because that is the one that speaks. A
+/// refusal there is caught by Ollama.Post, which turns a 400 and its JSON body into
+/// an exception carrying the reason.
+///
+/// A success that is not audio is still not audio, so the reply is checked for a
+/// RIFF header too: written to a .wav without that check, a reply that is not audio
+/// would make a file that says it is and is not, discovered only when something tries
+/// to play it.
 static byte[] Speak(HttpClient http, string model, string voice, string text)
 {
-    // Written out field by field rather than serialised from an object. Reflection
-    // based serialisation raises two trimming warnings for a payload of three strings,
-    // and this is both warning free and exactly what goes over the wire.
-    using MemoryStream buffer = new();
-
-    using (Utf8JsonWriter json = new(buffer))
+    byte[] audio = Ollama.Post(http, "/v1/audio/speech", json =>
     {
-        json.WriteStartObject();
         json.WriteString("model", model);
         json.WriteString("input", text);
         json.WriteString("voice", voice);
-        json.WriteEndObject();
-    }
+    });
 
-    using ByteArrayContent payload = new(buffer.ToArray());
-    payload.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-
-    using HttpResponseMessage response =
-        http.PostAsync(Endpoint, payload).GetAwaiter().GetResult();
-
-    byte[] body = response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
-
-    if (!response.IsSuccessStatusCode)
-        throw new InvalidOperationException($"the speech service refused this: {Reason(body)}");
-
-    // A success that is not audio is still not audio. Checked rather than assumed,
-    // because the shape of the reply is the only thing distinguishing a voice the
-    // model does not have from one it does.
-    if (body.Length < 12 || body[0] != (byte)'R' || body[1] != (byte)'I'
-        || body[2] != (byte)'F' || body[3] != (byte)'F')
+    if (audio.Length < 12 || audio[0] != (byte)'R' || audio[1] != (byte)'I'
+        || audio[2] != (byte)'F' || audio[3] != (byte)'F')
     {
-        throw new InvalidOperationException($"the speech service sent something that is not audio: {Reason(body)}");
+        throw new InvalidOperationException(
+            $"the speech service sent something that is not audio: {Ollama.ErrorMessage(Encoding.UTF8.GetString(audio))}");
     }
 
-    return body;
-}
-
-/// Pull the message out of an error reply, or show the start of whatever arrived.
-static string Reason(byte[] body)
-{
-    string text = Encoding.UTF8.GetString(body);
-
-    try
-    {
-        using JsonDocument document = JsonDocument.Parse(text);
-
-        if (document.RootElement.TryGetProperty("error", out JsonElement error)
-            && error.TryGetProperty("message", out JsonElement message))
-        {
-            return message.GetString() ?? text;
-        }
-    }
-    catch (JsonException)
-    {
-        // Not JSON, so the raw start of it is the most useful thing to show.
-    }
-
-    return text.Length > 200 ? text[..200] + "..." : text;
+    return audio;
 }
 
 /// Slow the speech to the pace the cloud voice reads at.

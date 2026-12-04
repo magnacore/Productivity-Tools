@@ -3,8 +3,8 @@
 #:package Spectre.Console@0.57.2
 #:package Terminal.Gui@2.4.17
 #:property Configuration=Release
-#:include utilities.cs
-#:include tui.cs
+#:include lib/utilities.cs
+#:include lib/tui.cs
 
 // Ask for watermark text once, then apply it across a whole selection of images
 // by calling image-watermark for each.

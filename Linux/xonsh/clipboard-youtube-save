@@ -2,7 +2,7 @@
 //bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
 #:package Spectre.Console@0.57.2
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // For each YouTube URL on the clipboard, look up the video's real title and drop
 // a stub file named after it into the capture inbox — so the backlog reads as

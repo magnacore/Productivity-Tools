@@ -22,7 +22,7 @@ public class ContactSheetTests
 
     private static (int Columns, int Rows, int TileWidth, int TileHeight) Grid(
         double aspect, int width = W, int height = H, int minTile = MinTile)
-        => Media.ContactGrid(width, height, aspect, minTile, MinTiles);
+        => ContactSheet.Grid(width, height, aspect, minTile, MinTiles);
 
     // --- The shape of the grid ----------------------------------------------
 
@@ -150,7 +150,7 @@ public class ContactSheetTests
     [InlineData(946, 968, 0)]
     [InlineData(946, 968, -2)]
     public void NonsenseInputGivesNoGrid(int width, int height, double aspect)
-        => Assert.Equal((0, 0, 0, 0), Media.ContactGrid(width, height, aspect, MinTile, MinTiles));
+        => Assert.Equal((0, 0, 0, 0), ContactSheet.Grid(width, height, aspect, MinTile, MinTiles));
 
     /// A canvas far too small for the floor still produces something usable rather
     /// than a divide by zero or a zero-sized tile.
@@ -158,7 +158,7 @@ public class ContactSheetTests
     public void ATinyCanvasStillProducesAGrid()
     {
         (int columns, int rows, int tileWidth, int tileHeight) =
-            Media.ContactGrid(64, 64, Landscape, MinTile, MinTiles);
+            ContactSheet.Grid(64, 64, Landscape, MinTile, MinTiles);
 
         Assert.True(columns >= 1 && rows >= 1);
         Assert.True(tileWidth >= 2 && tileHeight >= 2);
@@ -173,7 +173,7 @@ public class ContactSheetTests
     [Fact]
     public void FramesSpanTheWholeDuration()
     {
-        IReadOnlyList<double> times = Media.SpanTimes(600, 60);
+        IReadOnlyList<double> times = ContactSheet.SpanTimes(600, 60);
 
         Assert.Equal(60, times.Count);
         Assert.Equal(5, times[0], 6);
@@ -188,7 +188,7 @@ public class ContactSheetTests
     [Fact]
     public void NothingIsSampledAtZero()
     {
-        IReadOnlyList<double> times = Media.SpanTimes(7200, 66);
+        IReadOnlyList<double> times = ContactSheet.SpanTimes(7200, 66);
 
         Assert.True(times[0] > 0);
         Assert.True(times[^1] < 7200);
@@ -201,7 +201,7 @@ public class ContactSheetTests
     [InlineData(500)]
     public void TheSampleAlwaysReachesBothEnds(int count)
     {
-        IReadOnlyList<double> times = Media.SpanTimes(3600, count);
+        IReadOnlyList<double> times = ContactSheet.SpanTimes(3600, count);
 
         double slice = 3600.0 / count;
 
@@ -217,7 +217,7 @@ public class ContactSheetTests
     [Fact]
     public void TheTailIsClampedToTheLastRealFrame()
     {
-        IReadOnlyList<double> times = Media.SpanTimes(3.0, 66, tailMargin: 0.1);
+        IReadOnlyList<double> times = ContactSheet.SpanTimes(3.0, 66, tailMargin: 0.1);
 
         Assert.Equal(66, times.Count);
         Assert.All(times, t => Assert.True(t <= 2.9 + 1e-9, $"{t} is past the last frame"));
@@ -227,7 +227,7 @@ public class ContactSheetTests
     [Fact]
     public void AMarginLongerThanTheVideoDoesNotGoNegative()
     {
-        IReadOnlyList<double> times = Media.SpanTimes(1.0, 10, tailMargin: 5.0);
+        IReadOnlyList<double> times = ContactSheet.SpanTimes(1.0, 10, tailMargin: 5.0);
 
         Assert.All(times, t => Assert.True(t >= 0));
     }
@@ -235,7 +235,7 @@ public class ContactSheetTests
     [Fact]
     public void TimesNeverGoBackwards()
     {
-        IReadOnlyList<double> times = Media.SpanTimes(3.0, 66, tailMargin: 0.1);
+        IReadOnlyList<double> times = ContactSheet.SpanTimes(3.0, 66, tailMargin: 0.1);
 
         for (int i = 1; i < times.Count; i++)
             Assert.True(times[i] >= times[i - 1]);
@@ -247,7 +247,7 @@ public class ContactSheetTests
     [InlineData(600, 0)]
     [InlineData(600, -1)]
     public void NoDurationOrNoFramesGivesNothing(double duration, int count)
-        => Assert.Empty(Media.SpanTimes(duration, count));
+        => Assert.Empty(ContactSheet.SpanTimes(duration, count));
 
     // --- The shared pane ----------------------------------------------------
 

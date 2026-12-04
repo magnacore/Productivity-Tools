@@ -2,7 +2,8 @@
 //bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
 #:package Spectre.Console@0.57.2
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
+#:include lib/contact-sheet.cs
 
 // Turn videos into contact sheets: one webp per video, a grid of frames taken from
 // end to end of it.
@@ -97,10 +98,10 @@ Ui.Track2(videos, $"[bold cyan]{Ui.Esc(Ui.FitDescription($"{videos.Count} video(
         return;
     }
 
-    double aspect = Media.DisplayAspect(video);
+    double aspect = DisplayAspect(video);
 
     (int columns, int rows, int tileWidth, int tileHeight) =
-        Media.ContactGrid(canvasWidth, canvasHeight, aspect, minTileWidth, MinTiles());
+        ContactSheet.Grid(canvasWidth, canvasHeight, aspect, minTileWidth, MinTiles());
 
     // A forced count overrides one axis without disturbing the other's arithmetic:
     // the tile has to be resized to match, or the grid would not fill the canvas.
@@ -139,10 +140,10 @@ Ui.Track2(videos, $"[bold cyan]{Ui.Esc(Ui.FitDescription($"{videos.Count} video(
     // ffmpeg exits 0 and writes nothing -- so the sampler is told where to stop rather
     // than left to discover it as two missing tiles. A rate that cannot be read gives
     // no margin, which is the behaviour of a video long enough for it not to matter.
-    double frameRate = Media.FrameRate(video);
+    double frameRate = FrameRate(video);
     double tailMargin = frameRate > 0 ? 1.0 / frameRate : 0;
 
-    IReadOnlyList<double> times = Media.SpanTimes(duration, columns * rows, tailMargin);
+    IReadOnlyList<double> times = ContactSheet.SpanTimes(duration, columns * rows, tailMargin);
 
     if (dryRun)
     {
@@ -252,7 +253,7 @@ if (dryRun) Ui.Line("\n[bold yellow]Dry run:[/] nothing was written.");
 
 return Ui.Done(failures);
 
-/// Round down to an even number, with a floor of 2. Matches what ContactGrid does to
+/// Round down to an even number, with a floor of 2. Matches what ContactSheet.Grid does to
 /// its own tiles, so a forced grid comes out the same shape as a computed one -- every
 /// yuv420 encoder downstream wants even dimensions.
 static int EvenDown(int value) => value < 2 ? 2 : value - (value % 2);
@@ -268,3 +269,81 @@ static int MinCanvas() => 64;
 /// phone video reaches the same 32 frames as 8 columns of 4, where forcing 8 rows on
 /// it would have left every frame in a mostly black box.
 static int MinTiles() => 32;
+
+/// The video's nominal frame rate, or 0 if it cannot be read.
+///
+/// Wanted for one thing only: knowing how far before the end the last frame sits,
+/// so a sampler does not seek past it. ffprobe gives this as a rational -- "10/1",
+/// "30000/1001" -- so it is divided rather than parsed as a number.
+///
+/// Zero rather than a guess when it cannot be read. A caller that invents 25 fps
+/// for a file it knows nothing about would clamp real timestamps away on a slow
+/// camera's footage; one that gets 0 can decide for itself.
+static double FrameRate(string file)
+{
+    string output = Proc.Capture("ffprobe", "-v", "error", "-select_streams", "v:0",
+                                 "-show_entries", "stream=r_frame_rate",
+                                 "-of", "csv=p=0", file);
+
+    // First token only: a file carrying the same programme twice prints the rate
+    // once per programme, and some print a trailing comma.
+    string first = output.Split([',', '\n', '\r'],
+                                StringSplitOptions.RemoveEmptyEntries
+                              | StringSplitOptions.TrimEntries)
+                         .FirstOrDefault() ?? string.Empty;
+
+    string[] parts = first.Split('/', StringSplitOptions.TrimEntries);
+
+    if (parts.Length == 2
+        && double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double num)
+        && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double den)
+        && num > 0 && den > 0)
+        return num / den;
+
+    return double.TryParse(first, NumberStyles.Float, CultureInfo.InvariantCulture,
+                           out double plain) && plain > 0 ? plain : 0;
+}
+
+/// The shape of a video's picture as it is meant to be shown, width over height.
+///
+/// The container's display aspect ratio is preferred over the stored pixel
+/// dimensions, because they disagree on anamorphic footage: AVCHD stores 1440x1080
+/// and flags it 16:9, and laying a sheet out from 1440/1080 would make every tile
+/// the wrong shape on exactly the camcorder files this is most useful for.
+///
+/// Falls back to width/height, and then to 16:9, so an unreadable file still
+/// produces a sensible sheet rather than no sheet.
+static double DisplayAspect(string file)
+{
+    string output = Proc.Capture("ffprobe", "-v", "error", "-select_streams", "v:0",
+                                 "-show_entries", "stream=width,height,display_aspect_ratio",
+                                 "-of", "csv=p=0", file);
+
+    // One field per token, splitting on commas and newlines alike: a file carrying
+    // the same programme twice prints the whole row again, and some print a
+    // trailing comma. Taking the first of each kind is what survives both.
+    string[] fields = output.Split([',', '\n', '\r'],
+                                   StringSplitOptions.RemoveEmptyEntries
+                                 | StringSplitOptions.TrimEntries);
+
+    // "16:9" -- the only field with a colon in it, so it is found by shape rather
+    // than by position, which a missing width would otherwise shift.
+    foreach (string field in fields)
+    {
+        string[] sides = field.Split(':', StringSplitOptions.TrimEntries);
+
+        if (sides.Length == 2
+            && double.TryParse(sides[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double w)
+            && double.TryParse(sides[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double h)
+            && w > 0 && h > 0)
+            return w / h;
+    }
+
+    if (fields.Length >= 2
+        && int.TryParse(fields[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int pw)
+        && int.TryParse(fields[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int ph)
+        && pw > 0 && ph > 0)
+        return pw / (double)ph;
+
+    return 16.0 / 9.0;
+}

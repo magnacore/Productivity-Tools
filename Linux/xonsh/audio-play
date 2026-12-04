@@ -2,7 +2,7 @@
 //bin/true; exec /usr/bin/dotnet "$0" -- "$@" >/dev/null
 #:package Spectre.Console@0.57.2
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // This one program writes NOTHING to the terminal, which is why its header
 // redirects stdout to /dev/null and skips the usual terminal reset.

@@ -3,8 +3,8 @@
 #  check.sh — the suite's own rules, enforced.
 #
 #  Two parts:
-#    1. unit tests for utilities.cs (tests/), which is compiled into all 104
-#       programs, so a bug in it reaches every one of them
+#    1. unit tests for utilities.cs (tests/), which is compiled into every
+#       program, so a bug in it reaches all of them
 #    2. invariants that no compiler can check, each of which has been broken at
 #       least once and cost real debugging
 #
@@ -92,7 +92,7 @@ for p in $(programs); do [ -x "$REPO/$p" ] || offenders="$offenders $p"; done
 
 # 6. pymv/pycp were removed for being ~700x slower than a rename and for losing
 #    timestamps. Only comments should mention them now.
-if grep -l 'pymv\|pycp' "$REPO"/* 2>/dev/null | grep -qv 'README\|utilities.cs\|check.sh'; then
+if grep -l 'pymv\|pycp' "$REPO"/* "$REPO"/lib/* 2>/dev/null | grep -qv 'README\|utilities.cs\|check.sh'; then
     fail "pymv/pycp is called again somewhere"
 else
     pass "no pymv/pycp dependency"
@@ -131,7 +131,7 @@ fi
 #    pattern wants a declaration -- `var` followed by a name or a deconstruction --
 #    rather than the bare word, so "var" inside a string or an identifier is ignored.
 offenders=""
-for src in $(programs) utilities.cs tui.cs $(cd "$REPO" && echo tests/*.cs); do
+for src in $(programs) $(cd "$REPO" && echo lib/*.cs tests/*.cs); do
     [ -f "$REPO/$src" ] || continue
     n=$(grep -nE '(^|[[:space:];({])var[[:space:]]+[A-Za-z_(]' "$REPO/$src" 2>/dev/null \
         | grep -cvE '^[0-9]+:[[:space:]]*(//|\*|/\*)') || true

@@ -1,0 +1,164 @@
+#!/bin/sh
+//bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
+#:package Spectre.Console@0.57.2
+#:package Terminal.Gui@2.4.17
+#:property Configuration=Release
+#:include lib/utilities.cs
+#:include lib/tui.cs
+#:include lib/naming.cs
+
+// Dialog front end for file-folder-rename.
+//
+// Asks whether to rename automatically or to review each name first.
+//
+// Automatic hands everything over in one call. Interactive takes three steps, and the
+// renaming is still done only by file-folder-rename:
+//
+//   1. file-folder-rename --propose PLAN   the model proposes, nothing is renamed
+//   2. each name is shown here in turn, ready to accept with Enter or to edit
+//   3. file-folder-rename --apply PLAN     the accepted names are applied
+//
+// So every check against overwriting, against two items given one name, and against
+// invalid names happens in one place whichever way a run goes: a name typed here gets
+// exactly the scrutiny a name proposed by the model does.
+
+ArgVals a = new Args("file-folder-rename-tui",
+                     "Choose automatic or interactive in a dialog, then run file-folder-rename")
+    .Opt("-m", "--model", help: "Which ollama model reads the names (file-folder-rename's default if not given)")
+    .Flag("-n", "--dry-run", help: "Show the composed command without running it")
+    .Rest("paths", min: 1, help: "Files and folders to rename")
+    .Parse(args);
+
+List<string> modelArgs = a.StrOrNull("model") is string model ? ["--model", model] : [];
+
+int? mode = Dlg.Choose(
+    "File & Folder Rename",
+    "How should the new names be applied?",
+    "Automatic    -  rename everything as the model proposes",
+    "Interactive  -  review and edit each name before renaming");
+
+if (mode is null)
+{
+    Ui.Warn("Operation cancelled by user.");
+    return 0;
+}
+
+if (mode.Value == 0)
+{
+    List<string> callArgs = [.. modelArgs, .. a.Rest];
+
+    if (a.Flag("dry-run"))
+    {
+        Ui.Line($"[dim]file-folder-rename {Ui.Esc(string.Join(' ', callArgs))}[/]");
+        return 0;
+    }
+
+    return Proc.Call("file-folder-rename", callArgs);
+}
+
+if (a.Flag("dry-run"))
+{
+    Ui.Line($"[dim]file-folder-rename {Ui.Esc(string.Join(' ', [.. modelArgs, "--propose", "PLAN", .. a.Rest]))}[/]");
+    Ui.Line("[dim](review each name)[/]");
+    Ui.Line("[dim]file-folder-rename --apply PLAN[/]");
+    return 0;
+}
+
+// The plan lives in a scratch directory that removes itself however this ends,
+// Ctrl-C included.
+DirectoryInfo work = Fs.TempDirectory("file-folder-rename-tui-");
+
+try
+{
+    string proposed = Path.Combine(work.FullName, "proposed.json");
+    string accepted = Path.Combine(work.FullName, "accepted.json");
+
+    // Run in the terminal rather than captured, so its progress bar shows: at fifteen
+    // seconds a name, a silent wait would look like a hang.
+    int code = Proc.Call("file-folder-rename", [.. modelArgs, "--propose", proposed, .. a.Rest]);
+    if (code != 0 || !File.Exists(proposed)) return code == 0 ? 1 : code;
+
+    IReadOnlyList<PlanItem> plan = Naming.ReadPlanJson(File.ReadAllText(proposed));
+    List<PlanItem>? review = Review(plan);
+
+    if (review is null)
+    {
+        Ui.Warn("Stopped. Nothing was renamed.");
+        return 0;
+    }
+
+    if (review.Count == 0)
+    {
+        Ui.Warn("Nothing accepted. Nothing was renamed.");
+        return 0;
+    }
+
+    File.WriteAllText(accepted, Naming.PlanJson("reviewed", review));
+
+    return Proc.Call("file-folder-rename", "--apply", accepted);
+}
+finally
+{
+    Fs.DeleteTempDirectory(work);
+}
+
+/// Show each proposed name in turn, and return the ones to apply.
+///
+/// Enter accepts the name as shown, which may first be edited. Escape skips the item,
+/// and then asks whether to stop: skipping one name and abandoning the run are both
+/// things a reviewer wants, and there is no second key on a text box to tell them
+/// apart. Returns null to rename nothing at all.
+///
+/// A name that cannot be used is refused here, with the reason, and asked for again
+/// with the text as typed -- catching it now keeps the edit, where file-folder-rename
+/// would refuse it after the dialog had gone. Whether it collides with another file is
+/// left to file-folder-rename, which checks the whole plan against the disk at once.
+static List<PlanItem>? Review(IReadOnlyList<PlanItem> plan)
+{
+    List<PlanItem> accepted = [];
+
+    for (int i = 0; i < plan.Count; i++)
+    {
+        PlanItem item = plan[i];
+        string current = Path.GetFileName(Path.TrimEndingDirectorySeparator(item.Path));
+        string title = $"Rename {i + 1} of {plan.Count}";
+        string note = item.Note.Length > 0 ? $"No proposal: {item.Note}\n\n" : string.Empty;
+        string message = $"Current name:\n{current}\n\n{note}New name -- Enter to accept, Esc to skip:";
+        string text = item.Name;
+
+        while (true)
+        {
+            string? typed = Dlg.Input(title, message, text);
+
+            if (typed is null)
+            {
+                int? next = Dlg.Choose(
+                    "Skipped",
+                    $"{current} will keep its name.",
+                    "Carry on with the next one",
+                    "Stop, and rename the ones already accepted",
+                    "Stop, and rename nothing");
+
+                if (next == 0) break;
+                if (next == 1) return accepted;
+                return null;
+            }
+
+            // Spaces at either end are never wanted in a name, and are easy to type.
+            string name = typed.Trim();
+            string? problem = Naming.Problem(name);
+
+            if (problem is null)
+            {
+                accepted.Add(item with { Name = name, Note = "" });
+                break;
+            }
+
+            text = name;
+            message = $"Current name:\n{current}\n\nThat name cannot be used: {problem}.\n\n"
+                    + "New name -- Enter to accept, Esc to skip:";
+        }
+    }
+
+    return accepted;
+}

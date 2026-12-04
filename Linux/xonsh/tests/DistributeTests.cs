@@ -37,27 +37,27 @@ public class DistributeTests
 
     [Fact]
     public void NoFilesGivesNothing()
-        => Assert.Empty(Media.Distribute([], 3));
+        => Assert.Empty(Distribution.Counts([], 3));
 
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]
     public void NonPositivePartsGivesNothing(int parts)
-        => Assert.Empty(Media.Distribute(Uniform(10, 60), parts));
+        => Assert.Empty(Distribution.Counts(Uniform(10, 60), parts));
 
     /// More parts than files would mean an empty folder, which is worse than being
     /// told no. The caller turns this into a message naming how many files there are.
     [Fact]
     public void MorePartsThanFilesGivesNothing()
-        => Assert.Empty(Media.Distribute(Uniform(3, 60), 4));
+        => Assert.Empty(Distribution.Counts(Uniform(3, 60), 4));
 
     [Fact]
     public void ExactlyAsManyPartsAsFilesGivesOneEach()
-        => Assert.Equal([1, 1, 1, 1], Media.Distribute(Uniform(4, 60), 4));
+        => Assert.Equal([1, 1, 1, 1], Distribution.Counts(Uniform(4, 60), 4));
 
     [Fact]
     public void OnePartTakesEverything()
-        => Assert.Equal([5], Media.Distribute(Uniform(5, 60), 1));
+        => Assert.Equal([5], Distribution.Counts(Uniform(5, 60), 1));
 
     // --- The two structural guarantees --------------------------------------
 
@@ -71,7 +71,7 @@ public class DistributeTests
     [InlineData(100)]
     public void EveryFileIsPlacedExactlyOnce(int parts)
     {
-        IReadOnlyList<int> counts = Media.Distribute(Uniform(100, 60), parts);
+        IReadOnlyList<int> counts = Distribution.Counts(Uniform(100, 60), parts);
 
         Assert.Equal(parts, counts.Count);
         Assert.Equal(100, counts.Sum());
@@ -83,7 +83,7 @@ public class DistributeTests
     [InlineData(40)]
     [InlineData(100)]
     public void NoPartIsEmpty(int parts)
-        => Assert.DoesNotContain(0, Media.Distribute(Uniform(100, 60), parts));
+        => Assert.DoesNotContain(0, Distribution.Counts(Uniform(100, 60), parts));
 
     /// The case the reservation exists for: one enormous file at the front. Without
     /// holding a file back for each remaining part, the first part swallows the list
@@ -93,7 +93,7 @@ public class DistributeTests
     {
         double[] durations = [36000, 60, 60, 60, 60];
 
-        IReadOnlyList<int> counts = Media.Distribute(durations, 5);
+        IReadOnlyList<int> counts = Distribution.Counts(durations, 5);
 
         Assert.Equal([1, 1, 1, 1, 1], counts);
     }
@@ -105,7 +105,7 @@ public class DistributeTests
     {
         double[] durations = [60, 60, 60, 60, 36000];
 
-        IReadOnlyList<int> counts = Media.Distribute(durations, 5);
+        IReadOnlyList<int> counts = Distribution.Counts(durations, 5);
 
         Assert.Equal(5, counts.Count);
         Assert.Equal(5, counts.Sum());
@@ -117,7 +117,7 @@ public class DistributeTests
     /// Files that divide evenly should divide evenly, with no cleverness in the way.
     [Fact]
     public void EqualFilesDivideEqually()
-        => Assert.Equal([2, 2, 2, 2, 2], Media.Distribute(Uniform(10, 600), 5));
+        => Assert.Equal([2, 2, 2, 2, 2], Distribution.Counts(Uniform(10, 600), 5));
 
     /// The case from the request: a hundred minutes of media into seven parts, which
     /// is 14.28 minutes each and so cannot come out even.
@@ -130,7 +130,7 @@ public class DistributeTests
     {
         double[] durations = Uniform(100, 60);
 
-        IReadOnlyList<int> counts = Media.Distribute(durations, 7);
+        IReadOnlyList<int> counts = Distribution.Counts(durations, 7);
 
         Assert.Equal(100, counts.Sum());
 
@@ -148,7 +148,7 @@ public class DistributeTests
     [InlineData(1000, 31)]
     public void UniformFilesSplitToWithinOneFile(int files, int parts)
     {
-        IReadOnlyList<int> counts = Media.Distribute(Uniform(files, 60), parts);
+        IReadOnlyList<int> counts = Distribution.Counts(Uniform(files, 60), parts);
 
         double average = files / (double)parts;
 
@@ -166,7 +166,7 @@ public class DistributeTests
             1510, 275, 830, 640, 1100, 210, 1950, 380, 720, 1340,
         ];
 
-        IReadOnlyList<int> counts = Media.Distribute(durations, 4);
+        IReadOnlyList<int> counts = Distribution.Counts(durations, 4);
 
         Assert.Equal(20, counts.Sum());
 
@@ -185,7 +185,7 @@ public class DistributeTests
     {
         double[] durations = [100, 900, 200, 800, 300, 700, 400, 600];
 
-        IReadOnlyList<int> counts = Media.Distribute(durations, 3);
+        IReadOnlyList<int> counts = Distribution.Counts(durations, 3);
 
         // Reconstructing the list from the counts in order must give it back exactly.
         Assert.Equal(durations.Length, counts.Sum());
@@ -199,7 +199,7 @@ public class DistributeTests
     /// not drop everything into the first part.
     [Fact]
     public void UnreadableDurationsSplitEvenlyByCount()
-        => Assert.Equal([3, 3, 2, 2], Media.Distribute(Uniform(10, 0), 4));
+        => Assert.Equal([3, 3, 2, 2], Distribution.Counts(Uniform(10, 0), 4));
 
     /// A negative duration is nonsense ffprobe has produced before. It must not be
     /// able to drag the running total backwards and skew every boundary after it.
@@ -208,7 +208,7 @@ public class DistributeTests
     {
         double[] durations = [600, -5, 600, 600, -5, 600];
 
-        IReadOnlyList<int> counts = Media.Distribute(durations, 2);
+        IReadOnlyList<int> counts = Distribution.Counts(durations, 2);
 
         Assert.Equal(6, counts.Sum());
         Assert.DoesNotContain(0, counts);

@@ -24,7 +24,7 @@ Nothing is installed anywhere. These run in place, and find each other in place.
 //bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
 #:package Spectre.Console@0.57.2
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 ```
 
 Line 2 is doing two jobs at once. To `sh` it runs `/bin/true`, runs the file under
@@ -47,16 +47,30 @@ do not have the conda environment activated.
 
 ## Shared code
 
+The code programs include lives in `lib/`. This folder is `~/.local/bin`, so anything
+at its top level is on `PATH`; keeping the libraries in their own folder leaves the
+top level to the programs, the way `tests/` holds the tests.
+
 | File | Contents | Included by |
 | --- | --- | --- |
-| `utilities.cs` | `Ui`, `Proc`, `Fs`, `Media`, `Crypto`, `Snd`, `Clip`, `Num`, `Sys`, `Term`, `Power`, `Speech`, `Jobs`, `PassStore`, `Paths`, `Preview`, `Args` | every program |
-| `tui.cs` | `Dlg` — modal dialogs | the `-tui` wrappers that need a dialog box |
+| `lib/utilities.cs` | `Ui`, `Proc`, `Fs`, `Media`, `Crypto`, `Snd`, `Clip`, `Num`, `Sys`, `Term`, `Speech`, `Ollama`, `Jobs`, `PassStore`, `Paths`, `Preview`, `Args` and `ArgVals` | every program |
+| `lib/tui.cs` | `Dlg` — modal dialogs | the `-tui` wrappers that need a dialog box |
+| `lib/naming.cs` | `Naming`, `PlanItem` — the code around the renaming model | `file-folder-rename`, `file-folder-rename-tui` |
+| `lib/distribution.cs` | `Distribution` — splitting media into parts of equal length | `media-length-distribute` |
+| `lib/contact-sheet.cs` | `ContactSheet` — a contact sheet's grid and frame times | `video-convert-image` |
+| `lib/power.cs` | `Power`, `BatteryGuard` — mains or battery, and pausing encodes on battery | `video-convert` |
 
 `#:include` compiles the file into the including program, so **every type
 `utilities.cs` mentions must resolve in every program that includes it**. That is
 why `utilities.cs` references only the BCL and Spectre.Console, and why the
 Terminal.Gui helpers live in a separate `tui.cs` — otherwise every program would
 have to carry Terminal.Gui.
+
+For the same reason `utilities.cs` holds only code that more than one program uses.
+Logic that belongs to one program stays in it; if it needs unit tests, or is shared
+only by a program and its own `-tui`, it gets its own include file, compiled by those
+programs and by the tests, so a mistake in it can break one program rather than every
+one.
 
 Notable pieces:
 
@@ -81,6 +95,7 @@ audio-process ──────────────► audio-speed-change /
 media-length-move-tui ──────► media-length-move
 media-length-distribute-tui ► media-length-distribute
 epub-convert-multiple-tui ──► epub-convert-multiple / epub-split
+file-folder-rename-tui ─────► file-folder-rename --propose, then --apply
 image-watermark-tui ────────► image-watermark
 directory-file-permission-set-tui ─► directory-file-permission-set
 media-split-equal ──────────► file-tag-percentage
@@ -127,6 +142,7 @@ redirected. The wrappers are:
 | `audio-process-tui` | speed or volume, and the value | `audio-speed-change` / `audio-volume-change` |
 | `directory-file-permission-set-tui` | a permission preset | `directory-file-permission-set` |
 | `epub-convert-multiple-tui` | output format and page size | `epub-convert-multiple` / `epub-split` |
+| `file-folder-rename-tui` | automatic or interactive, then each name for review | `file-folder-rename` |
 | `file-rename-extension-tui` | the new extension | `file-rename-extension` |
 | `image-convert-tui` | whether to delete the originals | `image-convert` |
 | `image-watermark-tui` | the watermark text | `image-watermark` |
@@ -200,7 +216,8 @@ sensibly from a pipe or a cron job.
 
 This builds in place. It installs nothing. Run it once after cloning so the first
 real use of each program does not pay the compile, and again after editing
-`utilities.cs` — a change there invalidates every program's cache.
+`lib/utilities.cs` — a change there invalidates every program's cache. A change to
+one of the other files in `lib/` invalidates only the programs that include it.
 
 Build output goes to `~/.local/share/dotnet/runfile` (~2 MB per program).
 
@@ -220,8 +237,9 @@ side of that is that a broken file here is a broken command on the system, so ru
 
 Linking the directory rather than each file also settles `#:include` for free.
 Include paths resolve relative to the **entry file's own directory**, so a
-per-program symlink would need `utilities.cs`, `tui.cs` and `global.json` copied or
-linked next to it; with the directory linked they are already there.
+per-program symlink would need `lib/` and `global.json` copied or linked next to it
+-- a symlink to a single program fails to build, because dotnet looks for `lib/` beside
+the link -- whereas with the directory linked they are already there.
 
 Note that these share names with the xonsh originals. Whichever comes first on
 `PATH` wins, so install deliberately.
@@ -413,6 +431,12 @@ machine and nothing is billed. `text-to-speech-tui` asks which, and which voice.
 They share `Speech.Clean` and `Speech.Chunk`, because markup reads badly out loud
 whoever voices it and a chunk boundary is audible whoever speaks it. That code was
 private to the cloud program and so untestable; it is now covered.
+
+Both talk to ollama through `Ollama` in `utilities.cs`, as does `ocr-ollama`: where
+the server is, how a request is sent, and how its two error shapes are read -- its
+own routes say `{"error": "..."}`, the OpenAI-shaped ones `{"error": {"message":
+"..."}}` -- live there once. Each program keeps what is only its own: the prompt, how
+long it will wait, and for speech the check that the reply really is audio.
 
 What they do not share is why they split. Google refuses a request over 5,000
 characters, so the cloud program has no choice. The local model takes 32,000 tokens and
@@ -789,13 +813,51 @@ correctly shaped tall tiles, and landscape output is unchanged at 6x11.
 wants frames 0.045 seconds apart, and its final timestamps fall beyond the last real
 frame at 2.9 -- where ffmpeg exits 0 and writes nothing at all. Only checking the file
 on disk caught it, and without that check a missing tile would have shifted every later
-frame into the wrong cell and still looked plausible. `Media.SpanTimes` now takes a tail
+frame into the wrong cell and still looked plausible. `ContactSheet.SpanTimes` now takes a tail
 margin of one frame and repeats the closing frame instead.
 
 **The pane's shape is shared.** `Preview.Width` and `Preview.Height` were written out
 separately in `epub-convert-multiple`, which is how the two would have drifted the first
 time either was tuned. They are unitless on purpose: Calibre is handed PostScript
 points and this is handed pixels, and the rectangle is what they have in common.
+
+### Names read by a model
+
+`file-folder-rename` renames files and folders to one shape --
+`<name> <edition> - <author> <#tags>.<extension>`, leaving out what is not there --
+by asking a local model (ollama, `ornith-1.5:9b` unless `--model` says otherwise)
+which words are the work and which the person:
+
+```
+Inferno John Doe Second Edition.epub          ->  Inferno 2E - John Doe.epub
+Max Maven - Penguin Magic Lecture #archive.mkv ->  Penguin Magic Lecture - Max Maven #archive.mkv
+The Hard Thing About Hard Things _ Building a Business When -- Horowitz, Ben -- HarperCollins, ... .epub
+                                              ->  The Hard Thing About Hard Things - Ben Horowitz.epub
+```
+
+That is the part no pattern can do: `Max Maven - Penguin Magic Lecture` and `Never
+Gonna Give You Up - Rick Astley` have the same shape and opposite meanings. The rest is
+code in `naming.cs`, and none of it trusts the model:
+
+- the `#tags` and extension are taken off before the model sees the name and put back
+  untouched afterwards;
+- an edition the model reports is kept only if the name really states it -- in testing
+  a model put `2E` on a book with no edition and `1E` on `Vol. 1`;
+- nothing is renamed onto an invalid name, a name already taken, or a name given to
+  another item in the same run. Those are refused with the reason, and names are
+  compared ignoring case so a USB stick cannot merge two files.
+
+Thinking is off: with it, one name took five and a half minutes and reached the same
+answer. The prompt and the reply's schema are not tied to a model, and
+`tests/file-folder-rename-suite.tsv` scores any model in one command:
+
+```sh
+file-folder-rename --model gemma4 --evaluate tests/file-folder-rename-suite.tsv
+```
+
+`file-folder-rename-tui` asks automatic or interactive. Interactive runs `--propose` to a
+plan file, shows each name for review, and runs `--apply` on the ones accepted -- so a
+typed name gets exactly the checks a proposed one does.
 
 ### Waiting for mains
 

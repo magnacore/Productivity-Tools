@@ -3,7 +3,7 @@
 #:package Spectre.Console@0.57.2
 #:package VersOne.Epub@3.3.6
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // Split EPUBs into byte-bounded parts, each one a complete, valid EPUB.
 //

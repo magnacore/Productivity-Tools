@@ -3,7 +3,7 @@
 #:package Spectre.Console@0.57.2
 #:package PdfPig@0.1.15
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // Split PDFs into fixed-size parts, naming each with its part number, how many
 // pages remain, and how far through the document it is:

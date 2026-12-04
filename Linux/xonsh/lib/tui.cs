@@ -3,11 +3,11 @@
 //
 //  Included with:
 //      #:package Terminal.Gui@2.4.17
-//      #:include tui.cs
+//      #:include lib/tui.cs
 //
 //  Kept separate from utilities.cs on purpose. `#:include` compiles a file into
 //  the including program, so anything utilities.cs mentions would force
-//  Terminal.Gui onto all 88 scripts. Only the handful that put up a real dialog
+//  Terminal.Gui onto every program. Only the handful that put up a real dialog
 //  box pay for it.
 //
 //  These replace the prompt_toolkit shortcuts the xonsh wrappers used

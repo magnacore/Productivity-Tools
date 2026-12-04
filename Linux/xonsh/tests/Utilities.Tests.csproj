@@ -3,8 +3,8 @@
   <!--
     Unit tests for utilities.cs.
 
-    utilities.cs is #:include'd into all 104 programs, so a bug in it reaches every
-    one of them. It holds nothing but type declarations, which is what lets an
+    utilities.cs is #:include'd into every program, so a bug in it reaches all of
+    them. It holds nothing but type declarations, which is what lets an
     ordinary project compile it as a source file — the programs themselves are
     top-level statements in file-based apps and cannot be referenced at all.
 
@@ -27,7 +27,14 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="../utilities.cs" />
+    <Compile Include="../lib/utilities.cs" />
+    <!-- Each used by one program (or one program and its -tui) only, so kept out of
+         utilities.cs; compiled here so their logic is still tested. naming.cs
+         holds the guards against a rename overwriting a file. -->
+    <Compile Include="../lib/naming.cs" />
+    <Compile Include="../lib/distribution.cs" />
+    <Compile Include="../lib/contact-sheet.cs" />
+    <Compile Include="../lib/power.cs" />
   </ItemGroup>
 
   <ItemGroup>

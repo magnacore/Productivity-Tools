@@ -3,7 +3,7 @@
 #:package Spectre.Console@0.57.2
 #:package PdfPig@0.1.15
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
 
 // Merge PDFs into one, in name order.
 

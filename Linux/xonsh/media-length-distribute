@@ -2,7 +2,8 @@
 //bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
 #:package Spectre.Console@0.57.2
 #:property Configuration=Release
-#:include utilities.cs
+#:include lib/utilities.cs
+#:include lib/distribution.cs
 
 // Split all the media in the current directory into a given number of equal-length
 // folders. A 100 minute backlog in 7 parts becomes seven ~14 minute folders.
@@ -14,7 +15,7 @@
 // the input here is a count, and the duration falls out of the arithmetic.
 //
 // Playing order is kept: each part is a contiguous run of the sorted list, so a series
-// stays in sequence. The balancing is in Media.Distribute, which is tested.
+// stays in sequence. The balancing is in distribution.cs, which is tested.
 
 ArgVals a = new Args("media-length-distribute", "Distribute media into a number of equal-length folders")
     .Opt("-p", "--parts", @default: "7", help: "How many folders to divide the media into")
@@ -80,7 +81,7 @@ IReadOnlyList<double> durations = Ui.TrackParallel(
 
 double totalDuration = durations.Sum();
 
-IReadOnlyList<int> counts = Media.Distribute(durations, parts);
+IReadOnlyList<int> counts = Distribution.Counts(durations, parts);
 
 if (counts.Count == 0)
 {

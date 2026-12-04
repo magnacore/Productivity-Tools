@@ -1,0 +1,44 @@
+# Test names for file-folder-rename --evaluate.
+#
+# One name per line, then the expected title, author and edition, separated by tabs.
+# Expectations follow the program's rules rather than what a well-read person could
+# supply: an author is only as complete as the name makes it ("Cormen", not "Thomas
+# Cormen"), and a year that belongs to the name stays in it ("Annual Report 2023").
+#
+# Try a model with:
+#     file-folder-rename --model MODEL --evaluate tests/file-folder-rename-suite.tsv
+Inferno by john Doe	Inferno	John Doe	
+John Doe's Inferno	Inferno	John Doe	
+Inferno John Doe Second Edition	Inferno	John Doe	2E
+Max Maven - Penguin Magic Lecture	Penguin Magic Lecture	Max Maven	
+The Hard Thing About Hard Things _ Building a Business When -- Horowitz, Ben -- HarperCollins, [S_I_], 2014 -- Harper Business -- isbn13 9780062273208 -- ff3222f6e7ab6394cb8d799436c17c26	The Hard Thing About Hard Things	Ben Horowitz	
+Thinking, Fast and Slow - Daniel Kahneman	Thinking, Fast and Slow	Daniel Kahneman	
+kahneman_thinking_fast_and_slow	Thinking Fast and Slow	Kahneman	
+The Pragmatic Programmer 2nd Edition - Andrew Hunt	The Pragmatic Programmer	Andrew Hunt	2E
+[Carl Sagan] Cosmos	Cosmos	Carl Sagan	
+Sapiens - Yuval Noah Harari (2011).epub	Sapiens	Yuval Noah Harari	
+Richard Feynman - Lectures on Physics Vol 1	Lectures on Physics Vol 1	Richard Feynman	
+Design Patterns (Gamma, Helm, Johnson, Vlissides)	Design Patterns	Gamma	
+A Brief History of Time	A Brief History of Time		
+Blade Runner 1982 1080p BluRay x264	Blade Runner		
+Introduction to Algorithms, Fourth Edition - Cormen	Introduction to Algorithms	Cormen	4E
+www.library.net - The Art of War by Sun Tzu	The Art of War	Sun Tzu	
+Rowling, J.K. - Harry Potter and the Goblet of Fire	Harry Potter and the Goblet of Fire	J.K. Rowling	
+Steve Jobs by Walter Isaacson [EPUB]	Steve Jobs	Walter Isaacson	
+The Selfish Gene -- Dawkins, Richard -- Oxford University Press, 2006	The Selfish Gene	Richard Dawkins	
+Clean Architecture Robert C Martin	Clean Architecture	Robert C Martin	
+TED Talk - Simon Sinek - How Great Leaders Inspire Action	How Great Leaders Inspire Action	Simon Sinek	
+meditations marcus aurelius	Meditations	Marcus Aurelius	
+The Mythical Man-Month, 3rd ed., Frederick Brooks	The Mythical Man-Month	Frederick Brooks	3E
+Annual Report 2023	Annual Report 2023		
+Penguin Magic - Daniel Madison - Angle	Angle	Daniel Madison	
+Calculus 3rd ed. - Stewart	Calculus	Stewart	3E
+Operating System Concepts, Ed. 10 - Silberschatz	Operating System Concepts	Silberschatz	10E
+Linear Algebra Done Right 3e Axler	Linear Algebra Done Right	Axler	3E
+Hands-On Machine Learning (2nd Edition) Aurelien Geron	Hands-On Machine Learning	Aurelien Geron	2E
+The Art of Computer Programming Vol. 1 - Donald Knuth	The Art of Computer Programming Vol 1	Donald Knuth	
+Harrison's Principles of Internal Medicine, Volume 2, 21st Edition	Harrison's Principles of Internal Medicine Volume 2		21E
+The Oxford Handbook of Free Will, ed. Robert Kane	The Oxford Handbook of Free Will	Robert Kane	
+Chemistry Edition 2 Zumdahl	Chemistry	Zumdahl	2E
+Fundamentals of Physics 10th Edition Halliday Resnick Walker [PDF]	Fundamentals of Physics	Halliday	10E
+Absolute Java 6/e Walter Savitch	Absolute Java	Walter Savitch	6E

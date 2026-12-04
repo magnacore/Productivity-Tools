@@ -1,0 +1,578 @@
+#!/bin/sh
+//bin/true; /usr/bin/dotnet "$0" -- "$@"; __rc=$?; [ -t 1 ] && printf '\033[?1l\033>'; exit $__rc
+#:package Spectre.Console@0.57.2
+#:property Configuration=Release
+#:include lib/utilities.cs
+#:include lib/naming.cs
+
+// Rename files and folders to one consistent shape, using a language model running on
+// this machine to read the names:
+//
+//     <name> <edition> - <author> <#tags>.<extension>
+//
+//     Inferno John Doe Second Edition.epub   ->  Inferno 2E - John Doe.epub
+//     Max Maven - Penguin Magic Lecture #archive.mkv
+//                                            ->  Penguin Magic Lecture - Max Maven #archive.mkv
+//
+// Every part but the name is optional and is left out when there is nothing to put in
+// it. A folder has no extension.
+//
+// The model does one job: reading a messy name and saying which words are the work,
+// which are the person, and which state an edition. That is the part no pattern can do
+// -- "Max Maven - Penguin Magic Lecture" and "Never Gonna Give You Up - Rick Astley" have
+// the same shape and opposite meanings. Everything else is code, and none of it trusts
+// the model:
+//
+//   - the #tags and the extension are taken off before the model sees the name, and put
+//     back exactly as they were;
+//   - an edition the model reports is kept only if the name really states it;
+//   - nothing is renamed onto a name that is invalid, already taken, or given to
+//     another item in the same run. Those items are refused and reported instead, so a
+//     run can lose nothing whatever the model says.
+//
+// Three ways to run it:
+//
+//   file-folder-rename FILES...              propose and rename, in one go (the default)
+//   file-folder-rename -p PLAN.json FILES... propose only, writing what would be done
+//   file-folder-rename -a PLAN.json          rename as a plan says, asking no model
+//
+// The second and third exist for file-folder-rename-tui, which proposes, lets each name
+// be reviewed and edited, then applies the result. The review lives there rather than
+// here because a program that stops to ask cannot be run from a file manager key, a
+// pipe or another program; this one never asks anything.
+//
+// Any ollama model will do; --model picks one. The prompt below is plain instructions
+// and the reply's shape is enforced by ollama rather than requested of the model, so
+// nothing here is tied to a particular model. --evaluate scores a model against the
+// test names in tests/file-folder-rename-suite.tsv, so trying a new one is one command:
+//
+//   file-folder-rename --model gemma4 --evaluate tests/file-folder-rename-suite.tsv
+//
+// Default ornith-1.5:9b, from that suite on this machine: 30 of 35 at about 17 seconds
+// a name, against 21 of 35 at about 4 seconds for lfm3-omni, whose misses included an
+// invented author and invented editions. ornith's misses are judgement calls rather
+// than inventions: an author list with no commas kept whole, a first name supplied
+// from what it knows, a year dropped that belonged to the name, and a three-part name
+// read the other way round. Interactive mode, in file-folder-rename-tui, is the place
+// to catch those.
+
+using System.Text.Json;
+
+const string DefaultModel = "ornith-1.5:9b";
+
+// How long to wait for one name. A name takes about fifteen seconds with the default
+// model, but the first request of a run also loads the model from disk, and a larger
+// model loads for longer. HttpClient's default hundred seconds would abandon that.
+const int TimeoutMinutes = 10;
+
+// What the model is told. Plain instructions and no examples: examples were tried, and
+// with a model of this size they were copied rather than generalised from -- an "A - B"
+// example taught it that the person is always on one particular side. The name to read
+// is appended after "Input: ".
+//
+// The extension and #tags are removed before this is sent. Nothing else is: the year,
+// the publisher list and the release tags are all left for the model, because whether
+// "2023" belongs to the name ("Annual Report 2023") or is clutter ("Blade Runner 1982
+// 1080p") is a judgement, and the larger model makes it better than a pattern can.
+const string Prompt = """
+    You are a filename parser. The input is the name of a book, video or document.
+    Its file extension and #tags have already been removed; everything else is still
+    there, including publishing metadata, release tags, years, ISBNs and ids.
+
+    Reply with JSON only:
+    {"author": "", "edition": "", "title": ""}
+
+    author   The person the work is by, written "Firstname Lastname". Rewrite
+             "Lastname, Firstname" as "Firstname Lastname". Correct the
+             capitalisation. If several people are listed, use the first. Use ""
+             when the input names nobody. Never add a first name that is not there.
+    edition  The edition as a number followed by "E": "2E", "3E", "10E", "21E".
+             Only when the input states an edition, in any spelling: "Second
+             Edition", "2nd ed.", "Ed. 2", "Edition 2", "2e", "2/e". "ed." next to a
+             person's name means editor, not edition. A volume, part, season,
+             episode or year is not an edition. Otherwise "".
+    title    The name of the work itself, in Title Case. Keep a volume or part
+             number ("Vol 1", "Volume 2") as part of the title. Drop the subtitle.
+             Drop the edition, the author, publishers, places, years, ISBNs,
+             hexadecimal ids, website names and release tags such as "1080p",
+             "x264", "BluRay", "EPUB", "PDF".
+
+    Rules:
+    - In "A - B" either side may be the person: choose the side that is a human name.
+    - In "Title _ Subtitle -- Author -- Publisher -- ..." the title is before "_",
+      the author comes right after the first "--", and the rest is metadata.
+    - A leading website name, channel or label is metadata.
+    - "author" and "title" never share a word. A person's name alone is never a title.
+    - Copy words from the input. Never invent a title, author or edition.
+    """;
+
+// The reply's shape, enforced by ollama while the reply is decoded. Every field is a
+// plain string: an edition limited to a list of allowed values was tried, and a model
+// that must pick from a list picks something -- it put "2E" and "10E" on books that
+// have no edition. A free string can be empty, and is then checked in code.
+const string Schema = """
+    {
+      "type": "object",
+      "properties": {
+        "author":  { "type": "string" },
+        "edition": { "type": "string" },
+        "title":   { "type": "string" }
+      },
+      "required": ["author", "edition", "title"]
+    }
+    """;
+
+ArgVals a = new Args("file-folder-rename",
+                     "Rename files and folders to \"<name> <edition> - <author> <#tags>.<ext>\" using a local model")
+    .Opt("-m", "--model", @default: DefaultModel, help: "Which ollama model reads the names")
+    .Flag("-n", "--dry-run", help: "Show the new names without renaming anything")
+    .Opt("-p", "--propose", help: "Write the proposed names to this JSON file, renaming nothing")
+    .Opt("-a", "--apply", help: "Rename as this JSON file says, asking no model")
+    .Opt("-e", "--evaluate", help: "Score the model against a tab-separated test suite, renaming nothing")
+    .Rest("paths", min: 0, help: "Files and folders to rename")
+    .Parse(args);
+
+string model = a.Str("model");
+string? proposePath = a.StrOrNull("propose");
+string? applyPath = a.StrOrNull("apply");
+string? evaluatePath = a.StrOrNull("evaluate");
+bool dryRun = a.Flag("dry-run");
+
+// One job per run. Each of these says something different about where the names come
+// from and whether anything is renamed, and quietly preferring one would do the wrong
+// thing to somebody's files.
+int modes = (proposePath is null ? 0 : 1) + (applyPath is null ? 0 : 1) + (evaluatePath is null ? 0 : 1);
+
+if (modes > 1)
+{
+    Console.Error.WriteLine("error: --propose, --apply and --evaluate are separate jobs; give one");
+    return 2;
+}
+
+if ((applyPath is not null || evaluatePath is not null) && a.Rest.Count > 0)
+{
+    Console.Error.WriteLine("error: --apply and --evaluate take their names from their file, so paths cannot also be given");
+    return 2;
+}
+
+if (applyPath is null && evaluatePath is null && a.Rest.Count == 0)
+{
+    Console.Error.WriteLine("error: name some files or folders to rename");
+    return 2;
+}
+
+if (evaluatePath is not null) return Evaluate(evaluatePath, model);
+
+Ui.Begin(applyPath is not null ? "Renaming from a plan..." : "Renaming files and folders...");
+
+// --- Gather what to rename, and what to rename it to -----------------------------
+
+List<(string Source, string Name)> items = [];
+List<RenameStep> skipped = [];
+
+if (applyPath is not null)
+{
+    IReadOnlyList<(string Source, string Name)>? plan = ReadPlan(applyPath);
+    if (plan is null) return Ui.NoFiles($"Could not read the plan {applyPath}");
+
+    foreach ((string source, string name) in plan)
+    {
+        if (Exists(source)) items.Add((source, name));
+        else skipped.Add(new RenameStep(source, name, RenameVerdict.Refused, "it no longer exists"));
+    }
+}
+else
+{
+    List<string> sources = [];
+
+    foreach (string raw in Fs.SortedFiles(a.Rest))
+    {
+        // "Folder/" names the folder; without trimming, its file name would be empty.
+        string path = Path.TrimEndingDirectorySeparator(raw);
+        string name = Path.GetFileName(path);
+
+        if (!Exists(path))
+            skipped.Add(new RenameStep(path, name, RenameVerdict.Refused, "it does not exist"));
+        else if (name is "" or "." or "..")
+            // "/", "." and "..": a directory reached by a path, not a name in a folder.
+            skipped.Add(new RenameStep(path, raw, RenameVerdict.Refused, "it cannot be renamed by name"));
+        else if (name.StartsWith('.'))
+            // Hidden on purpose, and usually configuration that something else finds by
+            // its exact name. Not worth a model's opinion.
+            skipped.Add(new RenameStep(path, name, RenameVerdict.Refused, "hidden files are left alone"));
+        else
+            sources.Add(path);
+    }
+
+    if (sources.Count == 0)
+    {
+        ReportSkipped(skipped);
+        return Ui.NoFiles("Nothing to rename!");
+    }
+
+    IReadOnlyList<(string Name, string Note)>? proposals = ProposeAll(sources, model);
+    if (proposals is null)
+    {
+        Snd.Error();
+        Ui.End();
+        return 1;
+    }
+
+    if (proposePath is not null)
+    {
+        WritePlan(proposePath, model, sources, proposals);
+        ReportSkipped(skipped);
+        Ui.Ok($"Proposed names written to {proposePath}. Nothing was renamed.");
+        return Ui.Done();
+    }
+
+    for (int i = 0; i < sources.Count; i++)
+    {
+        // An item the model could not name stays as it is, and is reported as refused
+        // with the model's reason rather than silently passed over.
+        if (proposals[i].Note.Length > 0)
+            skipped.Add(new RenameStep(sources[i], Path.GetFileName(sources[i]),
+                                       RenameVerdict.Refused, proposals[i].Note));
+        else
+            items.Add((sources[i], proposals[i].Name));
+    }
+}
+
+// --- Check every rename before doing any ----------------------------------------------
+
+// One listing per folder, shared by every item in it, rather than one per item.
+Dictionary<string, HashSet<string>> listings = new(StringComparer.Ordinal);
+IReadOnlyList<RenameStep> steps = Naming.Check(items, (source, target) => Taken(source, target, listings));
+
+Report(steps, skipped, dryRun);
+
+int refused = skipped.Count + steps.Count(step => step.Verdict == RenameVerdict.Refused);
+List<RenameStep> toRename = [.. steps.Where(step => step.Verdict == RenameVerdict.Rename)];
+
+if (dryRun)
+{
+    Ui.Info($"Dry run: {toRename.Count} would be renamed, {refused} refused. Nothing was renamed.");
+    Ui.End();
+    return 0;
+}
+
+// --- Rename ------------------------------------------------------------------------
+
+int renamed = 0;
+int failed = 0;
+
+foreach (RenameStep step in Naming.ExecutionOrder(toRename))
+{
+    try
+    {
+        // Fs.Move never overwrites: a file uses File.Move without overwrite, and a folder
+        // uses Directory.Move, which refuses an existing target. So something that
+        // appeared at the target since it was checked makes this fail, not replace it.
+        Fs.Move(step.Source, step.Target);
+        renamed++;
+    }
+    catch (Exception ex) when (Fs.IsExpectedIoFailure(ex))
+    {
+        Ui.Err($"Could not rename {step.Source}: {ex.Message}");
+        failed++;
+    }
+}
+
+int unchanged = steps.Count(step => step.Verdict == RenameVerdict.Unchanged);
+Ui.Info($"Renamed {renamed}, unchanged {unchanged}, refused {refused}, failed {failed}.");
+
+if (refused + failed > 0)
+{
+    Snd.Error();
+    Ui.End();
+    return 1;
+}
+
+return Ui.Done();
+
+// =====================================================================================
+
+/// Whether a path names a file, a folder, or a symbolic link -- including one whose
+/// target is gone, which is still a name in the folder.
+static bool Exists(string path)
+    => Path.Exists(path) || new FileInfo(path).LinkTarget is not null;
+
+/// Whether `target` is already in use by something other than `source`.
+///
+/// Two questions, because filesystems differ. A folder entry with exactly this name is
+/// in use, whatever it is. Beyond that, the filesystem may report the name as existing
+/// when it only matches ignoring case -- a USB stick or phone does -- and then it is in
+/// use unless the match is the source itself, which is the one being renamed.
+static bool Taken(string source, string target, Dictionary<string, HashSet<string>> listings)
+{
+    string folder = Path.GetDirectoryName(Path.GetFullPath(target)) ?? "/";
+
+    if (!listings.TryGetValue(folder, out HashSet<string>? names))
+    {
+        names = new HashSet<string>(
+            Directory.EnumerateFileSystemEntries(folder).Select(Path.GetFileName).OfType<string>(),
+            StringComparer.Ordinal);
+        listings[folder] = names;
+    }
+
+    if (names.Contains(Path.GetFileName(target))) return true;
+
+    return Exists(target)
+        && !string.Equals(Path.GetFileName(source), Path.GetFileName(target),
+                          StringComparison.OrdinalIgnoreCase);
+}
+
+/// Ask the model for a new name for each item, one at a time.
+///
+/// Returns a name and an empty note for each item the model named, the item's current
+/// name and the reason for each it could not, and null when the model cannot be used at
+/// all -- ollama not running, or the model not pulled -- since then every item would
+/// fail the same way and saying so once is more use than saying it a hundred times.
+///
+/// One at a time, because the model has the machine's full attention either way:
+/// asking for two at once makes each slower without finishing sooner.
+static IReadOnlyList<(string Name, string Note)>? ProposeAll(IReadOnlyList<string> sources, string model)
+{
+    (string Name, string Note)[] results = new (string, string)[sources.Count];
+    string? fatal = null;
+
+    using HttpClient http = Ollama.NewClient(TimeSpan.FromMinutes(TimeoutMinutes));
+
+    Ui.Info($"Reading {sources.Count} name(s) with {model}. The first one also loads the model.");
+
+    Ui.Track(sources, $"[bold cyan]Reading names: [/]", (string source, int index) =>
+    {
+        string current = Path.GetFileName(source);
+
+        if (fatal is not null)
+        {
+            results[index] = (current, fatal);
+            return;
+        }
+
+        try
+        {
+            NameParts parts = Naming.Split(current, Directory.Exists(source));
+            Proposal proposal = Propose(http, model, parts);
+
+            results[index] = proposal.Name.Length > 0
+                ? (proposal.Name, string.Empty)
+                : (current, "the model found no name in it");
+
+            string shown = proposal.Name.Length > 0 ? Ui.Esc(proposal.Name) : "[yellow](no proposal)[/]";
+            Ui.Line(proposal.Name == current
+                ? $"[dim]{Ui.Esc(current)}  (already right)[/]"
+                : $"[dim]{Ui.Esc(current)}[/]\n  [green]→[/] {shown}");
+        }
+        catch (HttpRequestException ex)
+        {
+            fatal = $"ollama is not reachable at {Ollama.BaseUrl}: {ex.Message}";
+            results[index] = (current, fatal);
+        }
+        catch (OllamaRefusedException ex)
+        {
+            fatal = ex.Message.Contains("not found", StringComparison.OrdinalIgnoreCase)
+                ? $"ollama refused: {ex.Message}. Pull it with: ollama pull {model}"
+                : $"ollama refused: {ex.Message}";
+            results[index] = (current, fatal);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or JsonException or KeyNotFoundException
+                                       or TaskCanceledException)
+        {
+            // One unreadable reply loses one proposal, not the run.
+            results[index] = (current, $"the model's reply could not be used: {ex.Message}");
+        }
+    });
+
+    if (fatal is not null)
+    {
+        Ui.Err(fatal);
+        return null;
+    }
+
+    return results;
+}
+
+/// One name, read by the model and checked by code.
+static Proposal Propose(HttpClient http, string model, NameParts parts)
+{
+    if (parts.Stem.Length == 0) return new Proposal("", "", "", "");
+
+    JsonElement answer = Ask(http, model, Prompt + "\n\nInput: " + parts.Stem);
+
+    string title = Field(answer, "title");
+    string author = Naming.FirstAuthor(Field(answer, "author"));
+    string edition = Naming.ConfirmEdition(parts.Stem, Field(answer, "edition"));
+
+    return new Proposal(title, edition, author,
+                        Naming.Compose(title, edition, author, parts.Tags, parts.Extension));
+}
+
+/// Ask the model to read one name, and return its reply as a JSON object.
+///
+/// The schema makes ollama enforce the reply's shape while it is decoded, so it cannot
+/// be anything but an object with those three keys, whichever model writes it.
+///
+/// Thinking is turned off. Measured with ornith-1.5:9b on a filename: thinking ran to
+/// 1,333 tokens and five and a half minutes, and reached the same answer as not
+/// thinking. ollama 0.40 also drops thinking silently whenever a schema is given, so
+/// today asking for it does nothing -- but a later version may honour both, and a five
+/// minute pause per name is not something to inherit by accident.
+static JsonElement Ask(HttpClient http, string model, string prompt)
+{
+    string answer = Ollama.Generate(http, model, prompt, schema: Schema, think: false);
+
+    using JsonDocument document = JsonDocument.Parse(answer);
+    return document.RootElement.Clone();
+}
+
+/// A string field of the model's reply, or "" when it is missing or not a string.
+/// The schema should make both impossible, but a server that ignored the schema would
+/// otherwise take the run down with an exception.
+static string Field(JsonElement answer, string name)
+    => answer.ValueKind == JsonValueKind.Object
+       && answer.TryGetProperty(name, out JsonElement value)
+       && value.ValueKind == JsonValueKind.String
+        ? value.GetString() ?? string.Empty
+        : string.Empty;
+
+/// Print what will happen to each item: refusals with their reasons, then a table of
+/// the renames.
+static void Report(IReadOnlyList<RenameStep> steps, IReadOnlyList<RenameStep> skipped, bool dryRun)
+{
+    ReportSkipped([.. skipped, .. steps.Where(step => step.Verdict == RenameVerdict.Refused)]);
+
+    List<RenameStep> renames = [.. steps.Where(step => step.Verdict == RenameVerdict.Rename)];
+    if (renames.Count == 0) return;
+
+    Table table = Ui.NewTable(dryRun ? "Would rename" : "Renaming", "Current name", "New name");
+    for (int i = 0; i < renames.Count; i++)
+    {
+        table.AddRow(Ui.Dim(i, Ui.Esc(Path.GetFileName(renames[i].Source))),
+                     Ui.Dim(i, Ui.Esc(renames[i].Name)));
+    }
+
+    Ui.Show(table);
+}
+
+/// Name every item that will not be renamed, and why.
+static void ReportSkipped(IReadOnlyList<RenameStep> refused)
+{
+    foreach (RenameStep step in refused)
+    {
+        // The bare name reads best; "/" has none, so it is shown as given.
+        string shown = Path.GetFileName(step.Source) is { Length: > 0 } name ? name : step.Source;
+        Ui.Warn($"Not renaming {shown}: {step.Reason}");
+    }
+}
+
+/// Write a plan: each item's full path and its proposed name, plus a note where the
+/// model could not propose one. An item with a note keeps its current name, so the
+/// plan can be applied as it stands and that item is simply left alone.
+static void WritePlan(string path, string model, IReadOnlyList<string> sources,
+                      IReadOnlyList<(string Name, string Note)> proposals)
+{
+    List<PlanItem> items = [];
+    for (int i = 0; i < sources.Count; i++)
+        items.Add(new PlanItem(Path.GetFullPath(sources[i]), proposals[i].Name, proposals[i].Note));
+
+    File.WriteAllText(path, Naming.PlanJson(model, items));
+}
+
+/// Read a plan, possibly edited since it was written. Null, having said why, when it
+/// cannot be read or is not shaped like a plan.
+static IReadOnlyList<(string Source, string Name)>? ReadPlan(string path)
+{
+    try
+    {
+        return [.. Naming.ReadPlanJson(File.ReadAllText(path))
+                         .Select(item => (Path.TrimEndingDirectorySeparator(item.Path), item.Name))];
+    }
+    catch (Exception ex) when (Fs.IsExpectedIoFailure(ex) || ex is JsonException or KeyNotFoundException
+                                                                   or InvalidOperationException)
+    {
+        Ui.Err($"{path}: {ex.Message}");
+        return null;
+    }
+}
+
+/// Score a model against a suite of names with known answers, renaming nothing.
+///
+/// Each line of the suite is a name, then the expected title, author and edition,
+/// separated by tabs; a blank line or one starting with '#' is skipped. Compared ignoring
+/// case and punctuation, since "Thinking, Fast and Slow" and "Thinking Fast and Slow"
+/// are the same answer. The same code path as a real run, so the score is the
+/// program's, not the bare model's.
+static int Evaluate(string suitePath, string model)
+{
+    string[] lines;
+
+    try
+    {
+        lines = File.ReadAllLines(suitePath);
+    }
+    catch (Exception ex) when (Fs.IsExpectedIoFailure(ex))
+    {
+        Console.Error.WriteLine($"error: {suitePath}: {ex.Message}");
+        return 2;
+    }
+
+    Ui.Begin($"Evaluating {model}...");
+
+    using HttpClient http = Ollama.NewClient(TimeSpan.FromMinutes(TimeoutMinutes));
+    int passed = 0;
+    int total = 0;
+    Stopwatch clock = Stopwatch.StartNew();
+
+    foreach (string line in lines)
+    {
+        if (line.Trim().Length == 0 || line.StartsWith('#')) continue;
+
+        string[] fields = [.. line.Split('\t'), "", "", ""];
+        (string name, string title, string author, string edition) = (fields[0], fields[1], fields[2], fields[3]);
+
+        Proposal got;
+
+        try
+        {
+            got = Propose(http, model, Naming.Split(name, isDirectory: false));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OllamaRefusedException)
+        {
+            // Every remaining name would fail the same way.
+            Ui.Err(ex.Message);
+            Ui.End();
+            return 1;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or JsonException or TaskCanceledException)
+        {
+            got = new Proposal($"<{ex.Message}>", "", "", "");
+        }
+
+        total++;
+        bool ok = Same(got.Title, title) && Same(got.Author, author) && got.Edition == edition;
+        if (ok) passed++;
+
+        Ui.Line(ok
+            ? $"[green]ok  [/] {Ui.Esc(name)}"
+            : $"[red]FAIL[/] {Ui.Esc(name)}\n"
+              + $"       got  {Ui.Esc(got.Title)} | {Ui.Esc(got.Author)} | {Ui.Esc(got.Edition)}\n"
+              + $"       want {Ui.Esc(title)} | {Ui.Esc(author)} | {Ui.Esc(edition)}");
+    }
+
+    double average = total == 0 ? 0 : clock.Elapsed.TotalSeconds / total;
+    Ui.Info($"{model}: {passed} of {total} correct, {average:F1} seconds a name.");
+    Ui.End();
+    return 0;
+
+    static bool Same(string first, string second) => Simplify(first) == Simplify(second);
+
+    static string Simplify(string text)
+    {
+        string spaced = new([.. text.ToUpperInvariant().Select(c => char.IsLetterOrDigit(c) ? c : ' ')]);
+        return string.Join(' ', spaced.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+    }
+}
+
+/// What the model made of one name, once checked: the parts, and the name they compose.
+internal sealed record Proposal(string Title, string Edition, string Author, string Name);
